@@ -1,7 +1,14 @@
+import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { createAlarmAlerts } from "../src/alarms.js";
-import type { CameraConfig } from "../src/config.js";
+import { AGAIN_QUIET, createAlarmAlerts } from "../src/alarms.js";
+import type { CameraConfig, Config } from "../src/config.js";
+import { MAX_OPEN_SECONDS, type Track } from "../src/grouping.js";
 import type { NotifyPayload } from "../src/notifier.js";
+import { ReviewedStore } from "../src/reviewed.js";
+import { detectorSource } from "../src/source.js";
+import { ZoneStore } from "../src/zones.js";
 import { memorySource, moment } from "./memory-source.js";
 
 const NOW = 1_800_000_000;
@@ -49,7 +56,9 @@ describe("alarm alerts", () => {
       moment({ id: "y1", cameraId: "back_yard", start: NOW - 30, objects: ["smoke_alarm"], eventIds: ["y1"] }),
     ]);
     await s.a.tick();
-    expect(s.sent.map((p) => [p.moment_id, p.title])).toEqual([["c1", "CO alarm sounding"]]);
+    // it stopped before the app saw it (sounded while the app was down): said so, not "sounding"
+    expect(s.sent.map((p) => [p.moment_id, p.title])).toEqual([["c1", "CO alarm went off"]]);
+    expect(s.sent[0].message).toContain("it has stopped");
   });
 
   it("keeps trying when nobody got it", async () => {
@@ -80,5 +89,178 @@ describe("alarm alerts", () => {
     fail = false;
     t += 30;
     expect(await a.tick()).toBe(1);
+  });
+
+  // Public review 5.1: three ways a real alarm got no push.
+  describe("never loses an alarm", () => {
+    const porch = { ...cameras[0], alerts: { labels: ["person"] }, onlyInZones: [] } as unknown as CameraConfig;
+    const config = { momentGapSeconds: 30, detectDir: "/nonexistent", cameras: [porch] } as unknown as Config;
+    const alarm = (id: string, start: number, end: number | null, quiet?: number): Track => ({
+      id, camera: "front_porch", label: "smoke_alarm", start, end, score: 1, box: [0, 0, 1, 1], zones: [], kind: "sound",
+      ...(quiet !== undefined ? { quiet } : {}),
+    });
+    function real(tracks: () => Track[], fail: (p: NotifyPayload) => boolean = () => false, o: { file?: string; t?: number } = {}) {
+      let t = o.t ?? NOW;
+      const sent: NotifyPayload[] = [];
+      const afters: number[] = [];
+      const source = detectorSource({ config, zones: new ZoneStore(null), reviewed: new ReviewedStore(null), now: () => t, log: { tracks: () => tracks() } });
+      const list = source.list.bind(source);
+      source.list = (q) => (afters.push(q.after! - t), list(q));
+      const a = createAlarmAlerts({
+        cameras: [porch], source, publicUrl: "https://pl.example", now: () => t, log: () => {}, file: o.file,
+        send: async (p) => {
+          if (fail(p)) throw new Error("APNs 503");
+          sent.push(p);
+        },
+      });
+      return { a, sent, afters, at: (x: number) => (t = x) };
+    }
+
+    it("pushes an alarm still sounding after a restart, if it began within two hours (MAX_OPEN_SECONDS)", async () => {
+      const s = real(() => [alarm("s1", NOW - 15 * 60, null)]);
+      expect(await s.a.tick()).toBe(1);
+      expect(s.sent.map((p) => [p.moment_id, p.title])).toEqual([["s1", "Smoke alarm sounding"]]);
+    });
+
+    it("but not one that stopped more than ten minutes ago", async () => {
+      const s = real(() => [alarm("old", NOW - 40 * 60, NOW - 11 * 60), alarm("recent", NOW - 10 * 60, NOW - 2 * 60)]);
+      await s.a.tick();
+      expect(s.sent.map((p) => p.moment_id)).toEqual(["recent"]);
+    });
+
+    it("tries a failed still-sounding reminder again until it goes", async () => {
+      let down = false;
+      const s = real(() => [alarm("s1", NOW - 5, null)], () => down);
+      expect(await s.a.tick()).toBe(1);
+      down = true;
+      s.at(NOW + 121);
+      expect(await s.a.tick()).toBe(0);
+      down = false;
+      s.at(NOW + 125);
+      expect(await s.a.tick()).toBe(1);
+      expect(s.sent.map((p) => p.title)).toEqual(["Smoke alarm sounding", "Smoke alarm still sounding"]);
+      s.at(NOW + 400);
+      expect(await s.a.tick()).toBe(0);
+    });
+
+    it("pushes again when the alarm stops and starts again inside the moment gap, with its own reminder", async () => {
+      // hushed at NOW + 130 (the sound service ends it 20 s after its last beeps), sounding again 25 s later: the new
+      // alarm joins the same moment
+      let tracks = [alarm("s1", NOW - 5, null)];
+      const s = real(() => tracks);
+      await s.a.tick();
+      s.at(NOW + 125);
+      await s.a.tick(); // still sounding
+      tracks = [alarm("s1", NOW - 5, NOW + 130)];
+      s.at(NOW + 150);
+      expect(await s.a.tick()).toBe(0);
+      tracks = [alarm("s1", NOW - 5, NOW + 130), alarm("s2", NOW + 155, null)];
+      s.at(NOW + 165);
+      expect(await s.a.tick()).toBe(1);
+      expect(s.sent.at(-1)).toMatchObject({ moment_id: "s1", title: "Smoke alarm sounding again" });
+      expect(await s.a.tick()).toBe(0);
+      s.at(NOW + 165 + 121);
+      expect(await s.a.tick()).toBe(1);
+      expect(s.sent.map((p) => p.title)).toEqual(["Smoke alarm sounding", "Smoke alarm still sounding", "Smoke alarm sounding again", "Smoke alarm still sounding"]);
+    });
+
+    // PR 75 review: a decoder restart or a bark over a few groups ends the alarm while it keeps beeping; the sound
+    // service's new alarm says it heard the beeps just before (`quiet`), so it's the same alarm going on, not "again".
+    it("doesn't push 'again' when the alarm only flapped, and still sends its reminder", async () => {
+      let tracks = [alarm("s1", NOW - 5, null)];
+      const s = real(() => tracks);
+      expect(await s.a.tick()).toBe(1);
+      tracks = [alarm("s1", NOW - 5, NOW + 40), alarm("s2", NOW + 45, null, 1.5)];
+      s.at(NOW + 50);
+      expect(await s.a.tick()).toBe(0);
+      s.at(NOW + 53);
+      expect(await s.a.tick()).toBe(0);
+      s.at(NOW + 121);
+      expect(await s.a.tick()).toBe(1);
+      expect(s.sent.map((p) => p.title)).toEqual(["Smoke alarm sounding", "Smoke alarm still sounding"]);
+      // and a third flap after the reminder: nothing
+      tracks = [...tracks.slice(0, 1), alarm("s2", NOW + 45, NOW + 140, 1.5), alarm("s3", NOW + 150, null, 3)];
+      s.at(NOW + 160);
+      expect(await s.a.tick()).toBe(0);
+    });
+
+    it("pushes 'again' after real quiet, or when the sound service doesn't say", async () => {
+      for (const quiet of [AGAIN_QUIET, 24, undefined]) {
+        let tracks = [alarm("s1", NOW - 5, null)];
+        const s = real(() => tracks);
+        await s.a.tick();
+        tracks = [alarm("s1", NOW - 5, NOW + 10), alarm("s2", NOW + 35, null, quiet)];
+        s.at(NOW + 40);
+        expect(await s.a.tick()).toBe(1);
+        expect(s.sent.at(-1)?.title).toBe("Smoke alarm sounding again");
+      }
+    });
+
+    it("a failing reminder never holds back an 'again'", async () => {
+      let tracks = [alarm("s1", NOW - 5, null)];
+      const s = real(() => tracks, (p) => p.title.includes("still"));
+      await s.a.tick();
+      for (let x = NOW + 121; x < NOW + 200; x += 3) {
+        s.at(x);
+        await s.a.tick(); // the reminder fails and backs off
+      }
+      tracks = [alarm("s1", NOW - 5, NOW + 180), alarm("s2", NOW + 200, null, 15)];
+      s.at(NOW + 202);
+      expect(await s.a.tick()).toBe(1);
+      expect(s.sent.at(-1)?.title).toBe("Smoke alarm sounding again");
+    });
+
+    it("an app restart soon after an alarm stopped doesn't push it again", async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "alarms-"));
+      const file = path.join(dir, "alarms-sent.json");
+      let tracks = [alarm("s1", NOW - 5, null)];
+      const before = real(() => tracks, undefined, { file });
+      expect(await before.a.tick()).toBe(1);
+      tracks = [alarm("s1", NOW - 5, NOW + 60)];
+      before.at(NOW + 70);
+      await before.a.tick();
+      expect(JSON.parse(readFileSync(file, "utf8")).s1).toMatchObject({ tracks: ["s1"], end: NOW + 60 });
+      // restarted 5 minutes after it stopped
+      const after = real(() => tracks, undefined, { file, t: NOW + 360 });
+      expect(await after.a.tick()).toBe(0);
+      // without what was pushed, it would have said it went off (never "sounding" for a stopped alarm)
+      const forgot = real(() => tracks, undefined, { t: NOW + 360 });
+      expect(await forgot.a.tick()).toBe(1);
+      expect(forgot.sent[0].title).toBe("Smoke alarm went off");
+    });
+
+    it("starts as if nothing was pushed when its file can't be read", async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "alarms-"));
+      const file = path.join(dir, "alarms-sent.json");
+      mkdirSync(file); // EISDIR on read and on save
+      const s = real(() => [alarm("s1", NOW - 5, null)], undefined, { file });
+      expect(await s.a.tick()).toBe(1);
+    });
+
+    it("reads back two hours once, then only as far as it needs", async () => {
+      let tracks = [alarm("s1", NOW - 20 * 60, null)];
+      const s = real(() => tracks);
+      await s.a.tick();
+      s.at(NOW + 3);
+      await s.a.tick();
+      expect(s.afters[0]).toBe(-MAX_OPEN_SECONDS - 60);
+      expect(s.afters[1]).toBe(-20 * 60 - 3 - 60); // back to the open alarm it pushed
+      tracks = [alarm("s1", NOW - 20 * 60, NOW - 60)];
+      s.at(NOW + 15 * 60);
+      await s.a.tick();
+      s.at(NOW + 15 * 60 + 3);
+      await s.a.tick();
+      expect(s.afters.at(-1)).toBe(-10 * 60 - 60); // it ended over ten minutes ago: MAX_AGE
+    });
+
+    it("pushes a re-trigger of a long alarm whose moment began over ten minutes ago", async () => {
+      let tracks = [alarm("s1", NOW - 12 * 60, null)];
+      const s = real(() => tracks);
+      await s.a.tick();
+      tracks = [alarm("s1", NOW - 12 * 60, NOW), alarm("s2", NOW + 25, null)];
+      s.at(NOW + 35);
+      expect(await s.a.tick()).toBe(1);
+      expect(s.sent.at(-1)?.title).toBe("Smoke alarm sounding again");
+    });
   });
 });

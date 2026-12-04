@@ -16,6 +16,7 @@ export interface Track {
   snapshot?: string; // "YYYY-MM-DD/<id>.jpg" under its log's snapshots/
   snapDir?: string; // that snapshots/ folder (the detector's, or the sound service's)
   kind?: "sound"; // heard by the camera (services/sound: smoke / CO, glass, barks): grouped apart, one label per moment
+  quiet?: number; // smoke / CO: seconds of audio before it with none of its beeps (alarms.ts: "sounding again" or a flap)
 }
 
 export interface TrackGroup {

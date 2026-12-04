@@ -60,6 +60,10 @@ describe.skipIf(!existsSync(SCRIPT))("scripts/test-all.sh", () => {
     expect(script).toMatch(/^REQS=\(services\/detect\/requirements\.txt services\/search\/requirements\.txt\)$/m);
   });
 
+  it("runs the smoke / CO replay gate (never a detector that misses an alarm main catches)", () => {
+    expect(script).toMatch(/^\s*run "[^"]+" "\$PY" -I eval\/smoke_co_replay\.py eval\/sound_core_main\.py services\/sound\/sound_core\.py --gate$/m);
+  });
+
   it("is the gate: no GitHub Actions workflows to bill the account", () => {
     const dir = path.join(ROOT, ".github/workflows");
     expect(existsSync(dir) ? readdirSync(dir) : []).toEqual([]);

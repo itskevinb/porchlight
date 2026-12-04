@@ -337,8 +337,8 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual([(e["type"], e["id"]) for e in ended], [("end", evs[0]["id"])])
 
     def test_the_decoder_asks_go2rtc_for_audio_only(self):
-        """-allowed_media_types audio: go2rtc never sends this reader the 1080p video. The smoke / CO decoder is left
-        exactly as it is on main."""
+        """-allowed_media_types audio: go2rtc never sends this reader the 1080p video. The smoke / CO decoder too since
+        the public review (5.3): it used to pull the whole stream to drop the video."""
         seen = []
         old = ph.subprocess.Popen
         ph.subprocess.Popen = lambda args, **kw: seen.append(args)
@@ -348,10 +348,11 @@ class FinalReviewTest(unittest.TestCase):
         finally:
             ph.subprocess.Popen = old
         heard, sound = seen
-        self.assertEqual(heard[heard.index("-allowed_media_types") + 1], "audio")
-        self.assertLess(heard.index("-allowed_media_types"), heard.index("-i"))
-        self.assertIn("-vn", heard)
-        self.assertNotIn("-allowed_media_types", sound)
+        for args in (heard, sound):
+            self.assertEqual(args[args.index("-allowed_media_types") + 1], "audio")
+            self.assertLess(args.index("-allowed_media_types"), args.index("-i"))
+            self.assertIn("-vn", args)
+            self.assertEqual(args[args.index("-i") + 1], ps.GO2RTC_RTSP + CAM["record"]["stream"])
 
     @unittest.skipUnless((ROOT / "deploy").is_dir(), "deploy/ stays private (not in the public export)")
     def test_install_fingerprint_covers_everything_heard_runs(self):

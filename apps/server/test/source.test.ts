@@ -167,6 +167,15 @@ describe("event log", () => {
     expect(log.tracks(NOW - 3600, NOW).find((t) => t.id === "p1")?.end).toBe(NOW - 250);
   });
 
+  it("keeps how long an alarm's start says it was quiet, through its end record", () => {
+    const { dir, rec } = fixture();
+    const base = { id: "q1", camera: "back_yard", label: "smoke_alarm", start: NOW - 100, score: 1, box: [0, 0, 1, 1], kind: "sound" };
+    rec({ type: "start", ...base, quiet: 23.5 });
+    expect(new EventLog(dir).tracks(NOW - 3600, NOW).find((t) => t.id === "q1")?.quiet).toBe(23.5);
+    rec({ type: "end", ...base, end: NOW - 50 });
+    expect(new EventLog(dir).tracks(NOW - 3600, NOW).find((t) => t.id === "q1")).toMatchObject({ quiet: 23.5, end: NOW - 50 });
+  });
+
   it("forgets a day file the detector pruned (CORE-13)", () => {
     const { dir } = fixture();
     const log = new EventLog(dir);

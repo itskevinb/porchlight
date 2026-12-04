@@ -53,6 +53,7 @@ class ServiceTest(unittest.TestCase):
 
         lis = ps.Listener({"id": "front_porch", "record": {"stream": "porch_cam"}}, ps.Writer(Path(tempfile.mkdtemp())))
         lis.spawn = lambda: None
+        lis.has_audio = lambda: None  # go2rtc can't say: the usual backoff
 
         def loop():
             clock[0] += next(runs)
@@ -95,12 +96,15 @@ class ServiceTest(unittest.TestCase):
                 return 0
 
         lis.spawn = Proc
+        if "has_audio" not in vars(lis):  # never a real ffprobe from a test
+            lis.has_audio = lambda: None
         old = ps.stop
         ps.stop = FakeStop()
         try:
             lis.run()
         finally:
             ps.stop = old
+        return waits
 
     def test_a_decoder_that_gives_no_audio_never_stamps_last_audio(self):
         """PY-2: last_audio used to be set at spawn, so a crash-looping decoder kept SoundDeaf from ever firing."""
@@ -109,6 +113,83 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(lis.last_audio, 0.0)
         self.assertEqual(lis.m["restarts"], 3)
         self.assertGreater(lis.spawned_at, 0)
+
+    # Public review 5.3: a camera whose stream has no audio track restarted its decoder every minute, forever.
+    def test_a_stream_with_no_audio_track_is_asked_again_every_few_minutes_and_says_so(self):
+        lis = ps.Listener({"id": "panel", "record": {"stream": "panel_cam"}}, ps.Writer(Path(tempfile.mkdtemp())))
+        asked = []
+        lis.has_audio = lambda: asked.append(1) or False
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            waits = self.run_cycles(lis, chunks_per_run=0, cycles=9)
+        # asked again 5 s later first (PR 75 review: one answer while go2rtc sets the stream up again left it deaf for
+        # 5 min), then less and less often
+        self.assertEqual(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300])
+        self.assertEqual(len(asked), 9)
+        self.assertTrue(lis.no_audio_track)
+        self.assertEqual(out.getvalue().count("has no audio track"), 1)  # said once, not every pass
+        self.assertEqual(lis.last_audio, 0.0)  # the deaf alert keeps firing: nothing can be heard there
+        metrics = Path(tempfile.mkdtemp()) / "sound.prom"
+        old = ps.METRICS
+        ps.METRICS = metrics
+        try:
+            ps.write_metrics([lis])
+        finally:
+            ps.METRICS = old
+        self.assertIn('porchlight_sound_no_audio_track{camera="panel"} 1', metrics.read_text())
+
+    def test_one_no_audio_track_answer_is_asked_again_in_seconds(self):
+        lis = ps.Listener({"id": "panel", "record": {"stream": "panel_cam"}}, ps.Writer(Path(tempfile.mkdtemp())))
+        answers = iter([False, True, True])
+        lis.has_audio = lambda: next(answers)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            waits = self.run_cycles(lis, chunks_per_run=0, cycles=3)
+        self.assertEqual(waits, [5, 5, 10])  # then the decoder's usual backoff, never 300 s
+        self.assertFalse(lis.no_audio_track)
+        self.assertNotIn("has no audio track", out.getvalue())
+
+    def test_audio_coming_back_clears_it(self):
+        lis = ps.Listener({"id": "panel", "record": {"stream": "panel_cam"}}, ps.Writer(Path(tempfile.mkdtemp())))
+        lis.no_audio_track = True
+        lis.has_audio = lambda: True
+        with contextlib.redirect_stdout(io.StringIO()):
+            waits = self.run_cycles(lis, chunks_per_run=2, cycles=1)
+        self.assertFalse(lis.no_audio_track)
+        self.assertEqual(waits, [5])
+
+    def test_a_decoder_that_fails_for_another_reason_keeps_the_usual_backoff(self):
+        for answer in (None, True):  # go2rtc down / camera offline, or a stream with audio that failed
+            lis = ps.Listener({"id": "front_porch", "record": {"stream": "porch_cam"}}, ps.Writer(Path(tempfile.mkdtemp())))
+            lis.has_audio = lambda answer=answer: answer
+            with contextlib.redirect_stdout(io.StringIO()):
+                waits = self.run_cycles(lis, chunks_per_run=0, cycles=3)
+            self.assertEqual(waits, [5, 10, 20])
+            self.assertFalse(lis.no_audio_track)
+
+    def test_has_audio_reads_ffprobe(self):
+        lis = ps.Listener({"id": "panel", "record": {"stream": "panel_cam"}}, ps.Writer(Path(tempfile.mkdtemp())))
+        seen = []
+
+        def fake(out, code=0, exc=None):
+            def run(args, **kw):
+                seen.append(args)
+                if exc:
+                    raise exc
+                return ps.subprocess.CompletedProcess(args, code, out, "")
+            return run
+
+        old = ps.subprocess.run
+        try:
+            for run, want in ((fake("video\n"), False), (fake("video\naudio\n"), True), (fake("", 1), None),
+                              (fake(""), None), (fake("", exc=FileNotFoundError("ffprobe")), None),
+                              (fake("", exc=ps.subprocess.TimeoutExpired("ffprobe", 15)), None)):
+                ps.subprocess.run = run
+                self.assertIs(lis.has_audio(), want)
+        finally:
+            ps.subprocess.run = old
+        self.assertEqual(seen[0][0], "ffprobe")
+        self.assertEqual(seen[0][-1], ps.GO2RTC_RTSP + "panel_cam")  # go2rtc's restream, never the camera (rule 1)
 
     def test_audio_read_stamps_last_audio(self):
         lis = ps.Listener({"id": "front_porch", "record": {"stream": "porch_cam"}}, ps.Writer(Path(tempfile.mkdtemp())))

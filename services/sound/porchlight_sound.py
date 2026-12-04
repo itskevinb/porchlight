@@ -41,6 +41,10 @@ WATCH_CONFIG = os.environ.get("PORCHLIGHT_EXIT_ON_CONFIG_CHANGE") == "1"
 KEEP_DAYS = 400  # a handful of lines a year; the moments history keeps alarms this long too
 STALL_S = 30
 HEALTHY_RUN_S = 300  # a decoder run this long was healthy: its failure starts the backoff over
+NO_AUDIO_WAIT_S = 300  # a stream with no audio track is asked again this often (not every minute, forever)
+# ...after asking again 5 s later (a stream go2rtc is just setting up again can show no audio track once: believing it
+# left the listener deaf for 5 min, PR 75 review), then 10, 20, ... up to NO_AUDIO_WAIT_S
+NO_AUDIO_FIRST_S = 5
 CHUNK = sc.SR // 2  # read half a second at a time
 stop = threading.Event()
 
@@ -186,6 +190,8 @@ class Listener(threading.Thread):
         self.rms_dbfs = -120.0
         self.snapshots: dict[str, str] = {}  # alarm id -> snapshot, carried onto its end record
         self.m = {"restarts": 0, "alarms": {}}
+        self.no_audio_track = False  # go2rtc's stream for this camera has no audio: nothing can be heard (metric)
+        self.no_audio_wait = 0  # the wait after the last "no audio track" answer, 0 = none in a row
 
     # What this listener does with the audio (porchlight_heard.HeardListener does glass / barks instead).
     def hear(self, x: np.ndarray, t: float) -> list[dict]:
@@ -199,10 +205,26 @@ class Listener(threading.Thread):
         self.detector = sc.Detector(self.id)
 
     def spawn(self):
+        """Audio only: the RTSP demuxer sets up just the audio track (-allowed_media_types), so go2rtc never sends this
+        reader the video (-vn alone only drops it on output)."""
         return subprocess.Popen(
             ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-timeout", "10000000",
-             "-i", GO2RTC_RTSP + self.stream, "-vn", "-ac", "1", "-ar", str(sc.SR), "-f", "s16le", "pipe:1"],
+             "-allowed_media_types", "audio", "-i", GO2RTC_RTSP + self.stream, "-vn", "-ac", "1", "-ar", str(sc.SR),
+             "-f", "s16le", "pipe:1"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=CHUNK * 2)
+
+    def has_audio(self) -> bool | None:
+        """Does go2rtc's stream carry an audio track? None when it can't tell (go2rtc down, camera offline). Asked only
+        after a decoder that gave no audio at all, so a healthy listener never runs it."""
+        try:
+            p = subprocess.run(
+                ["ffprobe", "-v", "error", "-rtsp_transport", "tcp", "-timeout", "5000000", "-show_entries",
+                 "stream=codec_type", "-of", "csv=p=0", GO2RTC_RTSP + self.stream],
+                capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        kinds = p.stdout.split()
+        return None if p.returncode != 0 or not kinds else "audio" in kinds
 
     def run(self):
         backoff = 5
@@ -227,6 +249,21 @@ class Listener(threading.Thread):
             if time.monotonic() - started >= HEALTHY_RUN_S:  # loop() only ends by raising: reset here, not after it
                 backoff = 5
             self.m["restarts"] += 1
+            # A decoder that gave no audio at all: a stream without an audio track (a camera with no microphone, or
+            # its audio turned off) would otherwise restart every minute forever. Say so, and ask less often; the
+            # deaf alert keeps firing, since nothing can be heard there.
+            if self.last_audio < self.spawned_at and self.has_audio() is False:
+                wait = min(self.no_audio_wait * 2, NO_AUDIO_WAIT_S) if self.no_audio_wait else NO_AUDIO_FIRST_S
+                if self.no_audio_wait and not self.no_audio_track:  # the second answer in a row: believe it
+                    print(f"[{self.id}] its stream {self.stream} has no audio track, so nothing can be heard there: "
+                          f"asking again less and less often, up to every {NO_AUDIO_WAIT_S}s (turn Sound off for this "
+                          "camera if it has no microphone)", flush=True)
+                    self.no_audio_track = True
+                self.no_audio_wait = wait
+                stop.wait(wait)
+                continue
+            self.no_audio_track = False
+            self.no_audio_wait = 0
             print(f"[{self.id}] restarting audio decoder in {backoff}s", flush=True)
             stop.wait(backoff)
             backoff = min(backoff * 2, 60)
@@ -253,6 +290,9 @@ class Listener(threading.Thread):
                 raise RuntimeError("audio decoder ended")
             now = time.time()
             self.last_audio = now
+            if self.no_audio_track:
+                print(f"[{self.id}] its stream {self.stream} has audio now", flush=True)
+                self.no_audio_track = False
             x = np.frombuffer(buf, np.int16).astype(np.float32) / 32768
             if start is not None and abs(start + got / sc.SR - now) > 5:  # audio stalled or jumped: start over
                 for ev in self.close_all():
@@ -299,13 +339,14 @@ class Listener(threading.Thread):
 def write_metrics(cams: list[Listener]):
     lines = ["# TYPE porchlight_sound_last_audio_timestamp_seconds gauge", "# TYPE porchlight_sound_level_dbfs gauge",
              "# TYPE porchlight_sound_tone_peak_dbfs gauge", "# TYPE porchlight_sound_restarts_total counter",
-             "# TYPE porchlight_sound_alarms_total counter"]
+             "# TYPE porchlight_sound_alarms_total counter", "# TYPE porchlight_sound_no_audio_track gauge"]
     for c in cams:
         lab = f'camera="{c.id}"'
         lines += [f"porchlight_sound_last_audio_timestamp_seconds{{{lab}}} {c.last_audio:.0f}",
                   f"porchlight_sound_level_dbfs{{{lab}}} {c.rms_dbfs:.1f}",
                   f"porchlight_sound_tone_peak_dbfs{{{lab}}} {c.detector.peak_dbfs:.1f}",
-                  f"porchlight_sound_restarts_total{{{lab}}} {c.m['restarts']}"]
+                  f"porchlight_sound_restarts_total{{{lab}}} {c.m['restarts']}",
+                  f"porchlight_sound_no_audio_track{{{lab}}} {int(c.no_audio_track)}"]
         c.detector.peak_dbfs = -120.0  # loudest since the last write
         for kind in ("smoke_alarm", "co_alarm"):
             lines.append(f'porchlight_sound_alarms_total{{{lab},kind="{kind}"}} {c.m["alarms"].get(kind, 0)}')

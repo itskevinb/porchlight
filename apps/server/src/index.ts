@@ -646,7 +646,10 @@ if (key && describing.length && config.claude.maxPerHour > 0) {
 // Smoke and CO alarms: to everyone who sees the camera, whatever their rules or quiet hours (alarms.ts).
 const soundCams = config.cameras.filter((c) => c.sound);
 if (push && config.notify && soundCams.length) {
-  createAlarmAlerts({ cameras: config.cameras, source, send: push.sendUrgent, publicUrl: notifyUrl }).start();
+  createAlarmAlerts({
+    cameras: config.cameras, source, send: push.sendUrgent, publicUrl: notifyUrl,
+    file: path.join(config.stateDir, "alarms-sent.json"),
+  }).start();
   console.log(`alarm alerts on for ${soundCams.map((c) => c.id).join(", ")}`);
 }
 

@@ -20,6 +20,7 @@ interface Rec {
   crossed?: string[];
   snapshot?: string;
   kind?: string;
+  quiet?: number; // smoke / CO start: seconds of audio heard before it with none of its beeps (services/sound)
 }
 
 interface FileState {
@@ -138,5 +139,6 @@ function apply(tracks: Map<string, Track>, line: string, snapDir: string) {
     snapshot: r.snapshot ?? prev?.snapshot,
     snapDir,
     ...(r.kind === "sound" ? { kind: "sound" as const } : {}),
+    ...(typeof (r.quiet ?? prev?.quiet) === "number" ? { quiet: (r.quiet ?? prev?.quiet) as number } : {}),
   });
 }
