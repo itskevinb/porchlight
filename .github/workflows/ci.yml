@@ -1,0 +1,104 @@
+# Tests, and the Docker image on version tags.
+# Runs the project's checks: npm audit, typecheck, build, tests, pip-audit, every Python suite, and the alert rule tests
+# when deploy/ is present. Version tags (v*) also publish the multi-arch image to GHCR.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with: { node-version: 24, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - run: npm audit --audit-level=high
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+        env: { CI: "1" } # a reviewed exception fails 30 days before it expires (test/expiry.ts)
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with: { python-version: "3.13" }
+      - run: pip install -r services/detect/requirements.txt -r services/search/requirements.txt pip-audit
+      - run: pip-audit -r services/detect/requirements.txt -r services/search/requirements.txt
+      - run: cd services/detect && python -m unittest -q test_detect_core.py test_detect_service.py
+      - run: cd services/search && python -m unittest -q test_search.py test_faces.py
+      - run: cd services/sound && python -m unittest -q test_sound_core.py test_sound_service.py test_sound_classes.py test_heard_service.py
+      - run: cd services/aim && python -m unittest -q test_aim_core.py test_aim_service.py
+      - run: python services/recorder/test_recorder.py
+      - run: python services/models/test_fetch_models.py
+      - run: cd services/models && python -m unittest -q test_stage_assets.py
+        if: hashFiles('services/models/test_stage_assets.py') != ''  # release tooling, not in the public export
+      - run: python services/recorder/test_upkeep.py
+      - run: python -m unittest -q deploy/porchlight/test_openvino_check.py
+        if: hashFiles('deploy/porchlight/test_openvino_check.py') != ''  # deploy/ isn't in the public export
+      - run: python -m unittest -q deploy/monitoring/test_monitoring.py
+        if: hashFiles('deploy/monitoring/test_monitoring.py') != ''
+      # Alert rules (deploy/monitoring): promtool from Prometheus's release tarball, checked against its sha256sums.txt
+      - name: promtool
+        if: hashFiles('deploy/monitoring/alerts-porchlight.test.yml') != ''
+        env:
+          PROM: prometheus-3.16.0.linux-amd64
+          SHA256: 68727009472a2c02e1ff7f062fd5b3e637285bffc8fc2d340c76fb449d6e0f34
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/prom.tgz" "https://github.com/prometheus/prometheus/releases/download/v3.16.0/$PROM.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/prom.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/prom.tgz" -C "$RUNNER_TEMP" "$PROM/promtool"
+          echo "$RUNNER_TEMP/$PROM" >> "$GITHUB_PATH"
+      - run: cd deploy/monitoring && promtool check rules alerts-porchlight.yml && promtool test rules alerts-porchlight.test.yml
+        if: hashFiles('deploy/monitoring/alerts-porchlight.test.yml') != ''
+
+  image:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { fetch-depth: 0 } # every v* tag, to tell whether this one is the newest
+      - name: Image tags
+        id: tags
+        env:
+          OWNER: ${{ github.repository_owner }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          image="ghcr.io/${OWNER,,}/porchlight"
+          tags="$image:$TAG"
+          # :latest only moves to the newest release: a stable semver tag (vX.Y.Z, no suffix) that sorts last.
+          newest=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          if [ "$TAG" = "$newest" ]; then tags="$tags"$'\n'"$image:latest"; fi
+          { echo 'tags<<EOF'; echo "$tags"; echo EOF; } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          # The app and shared links link this exact tree as the image's source (AGPL-3.0 section 13, apps/server/src/about.ts).
+          build-args: |
+            PORCHLIGHT_VERSION=${{ github.ref_name }}
+            PORCHLIGHT_SOURCE_URL=${{ github.server_url }}/${{ github.repository }}/tree/${{ github.sha }}
+          cache-from: type=gha,scope=porchlight-image
+          cache-to: type=gha,scope=porchlight-image,mode=min # min: only the final layers, so it stays well under the 10 GB cache limit

@@ -1,0 +1,199 @@
+diff --git a/internal/api/api.go b/internal/api/api.go
+index dfb6511..d955450 100644
+--- a/internal/api/api.go
++++ b/internal/api/api.go
+@@ -34,6 +34,7 @@ func Init() {
+ 			UnixListen string `yaml:"unix_listen"`
+ 
+ 			AllowPaths []string `yaml:"allow_paths"`
++			LanPaths   []string `yaml:"lan_paths"` // Porchlight patch 0002 (lan.go)
+ 		} `yaml:"api"`
+ 	}
+ 
+@@ -69,6 +70,10 @@ func Init() {
+ 		Handler = middlewareAuth(cfg.Mod.Username, cfg.Mod.Password, cfg.Mod.LocalAuth, Handler) // 2nd
+ 	}
+ 
++	if cfg.Mod.LanPaths != nil {
++		Handler = middlewareLAN(cfg.Mod.LanPaths, Handler) // before auth and CORS (Porchlight patch 0002)
++	}
++
+ 	if log.Trace().Enabled() {
+ 		Handler = middlewareLog(Handler) // 1st
+ 	}
+diff --git a/internal/api/lan.go b/internal/api/lan.go
+new file mode 100644
+index 0000000..71874c9
+--- /dev/null
++++ b/internal/api/lan.go
+@@ -0,0 +1,53 @@
++package api
++
++// Porchlight patch 0002 (docker/go2rtc/patches): a guard for requests that don't come from this host.
++//
++// go2rtc's API has one listener and one rule for everyone: with no username, any LAN host (or a web page in any LAN
++// browser, through CORS) can rewrite the config, restart go2rtc and so run commands, and read the HomeKit keys.
++// Porchlight's app, detector and services all talk to go2rtc over loopback, and the LAN only needs a few read paths
++// (wall panels: MJPEG and the MSE socket; Prometheus: /api) plus HomeKit's two pairing POSTs. So:
++//
++//	api:
++//	  lan_paths: ["/api", "/api/stream.mjpeg", "/api/ws", "POST /pair-setup", "POST /pair-verify"]
++//
++// A request from anywhere but loopback is refused (403) unless its path is listed: "/path" allows GET and HEAD,
++// "METHOD /path" allows that method. Its src/dst/name query values must be plain stream names, so a LAN client can't
++// make go2rtc dial an address of its choosing (a second client on a camera that wedges with two). Loopback (127.x,
++// ::1, the unix socket) is untouched. No lan_paths = stock behaviour.
++
++import (
++	"net/http"
++	"regexp"
++	"slices"
++	"strings"
++)
++
++var plainName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
++
++func middlewareLAN(lanPaths []string, next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if !isLoopback(r.RemoteAddr) && !lanAllowed(lanPaths, r) {
++			http.Error(w, "Forbidden", http.StatusForbidden)
++			return
++		}
++		next.ServeHTTP(w, r)
++	})
++}
++
++func lanAllowed(lanPaths []string, r *http.Request) bool {
++	path := strings.TrimPrefix(r.URL.Path, basePath)
++	ok := slices.Contains(lanPaths, r.Method+" "+path) ||
++		((r.Method == http.MethodGet || r.Method == http.MethodHead) && slices.Contains(lanPaths, path))
++	if !ok {
++		return false
++	}
++	q := r.URL.Query()
++	for _, k := range []string{"src", "dst", "name"} {
++		for _, v := range q[k] {
++			if !plainName.MatchString(v) {
++				return false
++			}
++		}
++	}
++	return true
++}
+diff --git a/internal/api/lan_test.go b/internal/api/lan_test.go
+new file mode 100644
+index 0000000..514aa25
+--- /dev/null
++++ b/internal/api/lan_test.go
+@@ -0,0 +1,50 @@
++package api
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestMiddlewareLAN(t *testing.T) {
++	lan := []string{"/api", "/api/stream.mjpeg", "/api/ws", "POST /pair-setup", "POST /pair-verify"}
++	h := middlewareLAN(lan, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
++	cases := []struct {
++		remote, method, target string
++		want                   int
++	}{
++		{"10.0.0.43:5000", "GET", "/api/stream.mjpeg?src=porch_cam_mjpeg", 200},
++		{"10.0.0.44:5000", "GET", "/api/ws?src=yard_cam_h264_hd", 200},
++		{"10.0.0.41:5000", "GET", "/api", 200},
++		{"10.0.0.41:5000", "HEAD", "/api", 200},
++		{"[fe80::1%eth0]:5000", "POST", "/pair-verify", 200},
++		{"10.0.0.45:5000", "POST", "/pair-setup", 200},
++		{"10.0.0.45:5000", "GET", "/api/config", 403},
++		{"10.0.0.45:5000", "POST", "/api/config", 403},
++		{"10.0.0.45:5000", "PATCH", "/api/config", 403},
++		{"10.0.0.45:5000", "POST", "/api/restart", 403},
++		{"10.0.0.45:5000", "POST", "/api/exit", 403},
++		{"10.0.0.45:5000", "GET", "/api/homekit", 403},
++		{"10.0.0.45:5000", "PUT", "/api/streams?src=x&name=y", 403},
++		{"10.0.0.45:5000", "POST", "/api/stream.mjpeg?src=porch_cam", 403},
++		{"10.0.0.45:5000", "GET", "/pair-verify", 403},
++		{"10.0.0.45:5000", "GET", "/", 403},
++		{"10.0.0.45:5000", "GET", "/api/stream.mjpeg?src=rtsp://192.0.2.82/live0", 403},
++		{"10.0.0.45:5000", "GET", "/api/stream.mjpeg?src=ffmpeg:porch_cam%23video=mjpeg", 403},
++		{"10.0.0.45:5000", "GET", "/api/ws?src=porch_cam&src=exec:sh", 403},
++		{"10.0.0.45:5000", "GET", "/api/frame.jpeg?src=kitchen_panel", 403},
++		{"127.0.0.1:5000", "POST", "/api/config", 200},
++		{"127.0.0.1:5000", "POST", "/api/restart", 200},
++		{"[::1]:5000", "GET", "/api/homekit", 200},
++		{"@", "PATCH", "/api/config", 200},
++	}
++	for _, c := range cases {
++		r := httptest.NewRequest(c.method, c.target, nil)
++		r.RemoteAddr = c.remote
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, r)
++		if w.Code != c.want {
++			t.Errorf("%s %s from %s: got %d, want %d", c.method, c.target, c.remote, w.Code, c.want)
++		}
++	}
++}
+diff --git a/internal/api/ws/ws.go b/internal/api/ws/ws.go
+index 02c2f90..0913bd0 100644
+--- a/internal/api/ws/ws.go
++++ b/internal/api/ws/ws.go
+@@ -5,6 +5,7 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"net/url"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -19,7 +20,8 @@ import (
+ func Init() {
+ 	var cfg struct {
+ 		Mod struct {
+-			Origin string `yaml:"origin"`
++			Origin     string   `yaml:"origin"`
++			LanOrigins []string `yaml:"lan_origins"` // Porchlight patch 0002: pages on other hosts allowed to open the socket
+ 		} `yaml:"api"`
+ 	}
+ 
+@@ -27,6 +29,7 @@ func Init() {
+ 
+ 	log = app.GetLogger("api")
+ 
++	lanOrigins = cfg.Mod.LanOrigins
+ 	initWS(cfg.Mod.Origin)
+ 
+ 	api.HandleFunc("api/ws", apiWS)
+@@ -63,6 +66,8 @@ func HandleFunc(msgType string, handler WSHandler) {
+ 
+ var wsHandlers = make(map[string]WSHandler)
+ 
++var lanOrigins []string
++
+ func initWS(origin string) {
+ 	wsUp = &websocket.Upgrader{
+ 		ReadBufferSize:  4096,       // for SDP
+@@ -74,7 +79,7 @@ func initWS(origin string) {
+ 		// same origin + ignore port
+ 		wsUp.CheckOrigin = func(r *http.Request) bool {
+ 			origin := r.Header["Origin"]
+-			if len(origin) == 0 {
++			if len(origin) == 0 || slices.Contains(lanOrigins, origin[0]) {
+ 				return true
+ 			}
+ 			o, err := url.Parse(origin[0])
+diff --git a/internal/app/app.go b/internal/app/app.go
+index f1138e3..ac9a995 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -115,7 +115,7 @@ func readRevisionTime() (revision, vcsTime string) {
+ 			// Format: 1.9.13+dev.753d661[.dirty]
+ 			// Compatible with "awesomeversion" and "packaging.version" from python.
+ 			// Version will be larger than the previous release, but smaller than the next release.
+-			Version += "+porchlight.1" // Porchlight build: mDNS responder patch (pkg/mdns/server.go)
++			Version += "+porchlight.2" // Porchlight build: mDNS responder patch (pkg/mdns/server.go), LAN guard (internal/api/lan.go)
+ 		}
+ 	}
+ 	return

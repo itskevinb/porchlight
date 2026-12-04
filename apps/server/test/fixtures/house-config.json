@@ -1,0 +1,155 @@
+{
+  "_comment": "A neutral copy of a four-camera house for the tests (camerasetup.test.ts): the same cameras and options as the reference install, with public stream names. The private config/porchlight.json runs through the same tests when present.",
+  "cameras": [
+    {
+      "id": "back_yard",
+      "name": "Back yard",
+      "live": {
+        "tile": "yard_cam_720",
+        "full": "yard_cam"
+      },
+      "describe": true,
+      "note": "the back yard (deck, lawn, fence); a dog lives here",
+      "alerts": {
+        "labels": [
+          "person",
+          "car"
+        ]
+      },
+      "record": {
+        "stream": "yard_cam_sub",
+        "days": 5
+      },
+      "detect": {
+        "stream": "yard_cam_sub",
+        "labels": [
+          "person",
+          "dog",
+          "cat",
+          "animal"
+        ],
+        "maxFps": 3,
+        "width": 704
+      }
+    },
+    {
+      "id": "front_porch",
+      "name": "Front porch",
+      "live": {
+        "tile": "porch_cam",
+        "full": "porch_cam"
+      },
+      "describe": true,
+      "faces": true,
+      "sound": true,
+      "note": "the front porch looking out to the street",
+      "alerts": {
+        "labels": [
+          "person",
+          "car"
+        ]
+      },
+      "onlyInZones": [
+        "car"
+      ],
+      "deliveries": true,
+      "record": {
+        "stream": "porch_cam",
+        "days": 5
+      },
+      "detect": {
+        "stream": "porch_cam",
+        "labels": [
+          "person",
+          "dog",
+          "cat",
+          "animal",
+          "car"
+        ],
+        "maxFps": 3,
+        "width": 960,
+        "thresholds": {
+          "person": 0.65
+        }
+      },
+      "notify": {
+        "labels": [
+          "person",
+          "car",
+          "package"
+        ]
+      },
+      "loiter": {
+        "seconds": 120,
+        "labels": [
+          "person"
+        ]
+      }
+    },
+    {
+      "id": "kitchen",
+      "name": "Kitchen",
+      "live": {
+        "tile": "kitchen_panel",
+        "full": "kitchen_panel"
+      },
+      "indoor": true,
+      "alerts": {
+        "labels": [
+          "person"
+        ]
+      },
+      "record": {
+        "stream": "kitchen_panel",
+        "days": 5,
+        "eventsOnly": true
+      },
+      "detect": {
+        "stream": "kitchen_panel",
+        "labels": [
+          "person",
+          "dog",
+          "cat"
+        ],
+        "maxFps": 2,
+        "width": 640
+      }
+    },
+    {
+      "id": "music_room",
+      "name": "Music room",
+      "live": {
+        "tile": "music_panel",
+        "full": "music_panel"
+      },
+      "indoor": true,
+      "alerts": {
+        "labels": [
+          "person"
+        ]
+      },
+      "record": {
+        "stream": "music_panel",
+        "days": 5,
+        "eventsOnly": true
+      },
+      "detect": {
+        "stream": "music_panel",
+        "labels": [
+          "person",
+          "dog",
+          "cat"
+        ],
+        "maxFps": 2,
+        "width": 640,
+        "thresholds": {
+          "person": 0.65
+        }
+      },
+      "aim": false,
+      "pauseWhenHome": [
+        "avery"
+      ]
+    }
+  ]
+}

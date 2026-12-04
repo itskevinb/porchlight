@@ -1,0 +1,14 @@
+Porchlight model files: licences and changes
+
+These files are copies of, or were converted from, the works below. Each licence text is in this folder.
+
+rfdetr-nano-int8.xml / .bin   RF-DETR Nano (Roboflow, Apache-2.0: LICENSE-rf-detr.txt). Exported to ONNX, quantised to
+                              INT8 with OpenVINO NNCF and saved as OpenVINO IR. Changed from the original.
+clip-image.* / clip-text.*    OpenCLIP ViT-B/32, laion2b_s34b_b79k weights (MIT: LICENSE-open_clip.txt). Image and text
+                              towers exported to OpenVINO FP16. Changed from the original.
+face_detection_yunet_2023mar.onnx   YuNet, OpenCV Zoo (MIT: LICENSE-opencv_zoo-yunet.txt). Unchanged.
+face_recognition_sface_2021dec.onnx SFace, OpenCV Zoo (Apache-2.0: LICENSE-opencv_zoo-sface.txt). Unchanged.
+yamnet.xml / .bin             YAMNet, Google (Apache-2.0: LICENSE-tensorflow-models-yamnet.txt). Keras weights converted to
+                              OpenVINO FP32. Changed from the original.
+
+The Apache License, Version 2.0 itself: LICENSE-Apache-2.0.txt.

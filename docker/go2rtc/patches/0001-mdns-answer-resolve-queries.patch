@@ -1,0 +1,227 @@
+diff --git a/internal/app/app.go b/internal/app/app.go
+index cbce37e..f1138e3 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -115,7 +115,7 @@ func readRevisionTime() (revision, vcsTime string) {
+ 			// Format: 1.9.13+dev.753d661[.dirty]
+ 			// Compatible with "awesomeversion" and "packaging.version" from python.
+ 			// Version will be larger than the previous release, but smaller than the next release.
+-			Version += "+dev." + revision
++			Version += "+porchlight.1" // Porchlight build: mDNS responder patch (pkg/mdns/server.go)
+ 		}
+ 	}
+ 	return
+diff --git a/pkg/mdns/server.go b/pkg/mdns/server.go
+index 802c07c..3f26b4f 100644
+--- a/pkg/mdns/server.go
++++ b/pkg/mdns/server.go
+@@ -2,6 +2,7 @@ package mdns
+ 
+ import (
+ 	"net"
++	"strings"
+ 
+ 	"github.com/miekg/dns"
+ )
+@@ -20,74 +21,167 @@ func Serve(service string, entries []*ServiceEntry) error {
+ }
+ 
+ func (b *Browser) Serve(entries []*ServiceEntry) error {
++	// Porchlight patch (2026-10-19): Apple devices resolve an accessory with TXT/SRV/A questions, often sent
++	// unicast to the accessory's IP:5353 (QU bit set). Stock go2rtc only answered PTR questions on the multicast
++	// socket, so iPhones could see the camera but never resolve it (Add Accessory failed, hubs went No Response).
+ 	names := make(map[string]*ServiceEntry, len(entries))
++	hosts := make(map[string]*ServiceEntry, len(entries))
+ 	for _, entry := range entries {
+-		name := entry.name() + "." + b.Service
+-		names[name] = entry
++		names[strings.ToLower(entry.name()+"."+b.Service)] = entry
++		hosts[strings.ToLower(entry.name()+".local.")] = entry
+ 	}
+ 
+-	buf := make([]byte, 1500)
++	// queries sent straight to this host's IP land on the per-interface sockets, not the multicast receiver
++	for _, send := range b.Sends {
++		go func(conn net.PacketConn) {
++			buf := make([]byte, 9000)
++			for {
++				n, addr, err := conn.ReadFrom(buf)
++				if err != nil {
++					return
++				}
++				b.answer(buf[:n], addr, true, conn, entries, names, hosts)
++			}
++		}(send)
++	}
++
++	buf := make([]byte, 9000)
+ 	for {
+ 		n, addr, err := b.Recv.ReadFrom(buf)
+ 		if err != nil {
+ 			break
+ 		}
++		b.answer(buf[:n], addr, false, nil, entries, names, hosts)
++	}
+ 
+-		var req dns.Msg // request
+-		if err = req.Unpack(buf[:n]); err != nil {
+-			continue
+-		}
++	return nil
++}
+ 
+-		// skip messages without Questions
+-		if req.Question == nil {
+-			continue
+-		}
++func (b *Browser) answer(data []byte, addr net.Addr, direct bool, conn net.PacketConn, entries []*ServiceEntry, names, hosts map[string]*ServiceEntry) {
++	var req dns.Msg // request
++	if err := req.Unpack(data); err != nil || req.Response || req.Question == nil {
++		return
++	}
+ 
+-		remoteIP := addr.(*net.UDPAddr).IP
+-		localIP := b.MatchLocalIP(remoteIP)
++	remote := addr.(*net.UDPAddr)
++	localIP := b.MatchLocalIP(remote.IP)
++	// skip messages from unknown networks (can be docker network)
++	if localIP == nil {
++		return
++	}
+ 
+-		// skip messages from unknown networks (can be docker network)
+-		if localIP == nil {
++	var res dns.Msg // response
++	unicast := direct || remote.Port != 5353
++	for _, q := range req.Question {
++		if q.Qclass&0x8000 != 0 {
++			unicast = true // QU: the asker wants the answer sent to it
++		}
++		if q.Qclass&^0x8000 != dns.ClassINET && q.Qclass&^0x8000 != dns.ClassANY {
+ 			continue
+ 		}
++		name := strings.ToLower(q.Name)
+ 
+-		var res dns.Msg // response
+-		for _, q := range req.Question {
+-			if q.Qtype != dns.TypePTR || q.Qclass != dns.ClassINET {
+-				continue
+-			}
+-
++		switch q.Qtype {
++		case dns.TypePTR:
+ 			if q.Name == ServiceDNSSD {
+ 				AppendDNSSD(&res, b.Service)
+-			} else if q.Name == b.Service {
++			} else if strings.EqualFold(q.Name, b.Service) {
+ 				for _, entry := range entries {
+ 					AppendEntry(&res, entry, b.Service, localIP)
+ 				}
+-			} else if entry, ok := names[q.Name]; ok {
+-				AppendEntry(&res, entry, b.Service, localIP)
++			}
++		case dns.TypeTXT, dns.TypeSRV, dns.TypeANY:
++			if entry, ok := names[name]; ok {
++				AppendInstance(&res, entry, b.Service, localIP, q.Qtype)
++			} else if entry, ok = hosts[name]; ok && q.Qtype == dns.TypeANY {
++				AppendHost(&res, entry, localIP, true)
++			}
++		case dns.TypeA:
++			if entry, ok := hosts[name]; ok {
++				AppendHost(&res, entry, localIP, true)
+ 			}
+ 		}
++	}
+ 
+-		if res.Answer == nil {
+-			continue
++	if res.Answer == nil {
++		return
++	}
++
++	res.MsgHdr.Response = true
++	res.MsgHdr.Authoritative = true
++	if remote.Port != 5353 {
++		// legacy unicast query (not from port 5353): echo the id and questions (RFC 6762 6.7)
++		res.Id = req.Id
++		res.Question = req.Question
++		for _, rr := range append(res.Answer, res.Extra...) {
++			rr.Header().Class &^= 0x8000 // no cache-flush bit in legacy unicast answers
+ 		}
++	}
+ 
+-		res.MsgHdr.Response = true
+-		res.MsgHdr.Authoritative = true
++	out, err := res.Pack()
++	if err != nil {
++		return
++	}
+ 
+-		data, err := res.Pack()
+-		if err != nil {
+-			continue
++	if unicast {
++		send := conn
++		if send == nil {
++			send = b.sendFor(localIP)
+ 		}
+-
+-		for _, send := range b.Sends {
+-			_, _ = send.WriteTo(data, MulticastAddr)
++		if send != nil {
++			_, _ = send.WriteTo(out, remote)
++		}
++		if remote.Port != 5353 {
++			return
+ 		}
+ 	}
++	for _, send := range b.Sends {
++		_, _ = send.WriteTo(out, MulticastAddr)
++	}
++}
+ 
++func (b *Browser) sendFor(ip net.IP) net.PacketConn {
++	for _, send := range b.Sends {
++		if send.LocalAddr().(*net.UDPAddr).IP.Equal(ip) {
++			return send
++		}
++	}
+ 	return nil
+ }
+ 
++// AppendInstance answers a TXT / SRV / ANY question about one service instance, with its host's A record as extra.
++func AppendInstance(msg *dns.Msg, entry *ServiceEntry, service string, ip net.IP, qtype uint16) {
++	ptrName := entry.name() + "." + service
++	srvName := entry.name() + ".local."
++	if qtype == dns.TypeTXT || qtype == dns.TypeANY {
++		msg.Answer = append(msg.Answer, &dns.TXT{
++			Hdr: dns.RR_Header{Name: ptrName, Rrtype: dns.TypeTXT, Class: ClassCacheFlush, Ttl: 4500},
++			Txt: entry.TXT(),
++		})
++	}
++	if qtype == dns.TypeSRV || qtype == dns.TypeANY {
++		msg.Answer = append(msg.Answer, &dns.SRV{
++			Hdr:    dns.RR_Header{Name: ptrName, Rrtype: dns.TypeSRV, Class: ClassCacheFlush, Ttl: 120},
++			Port:   entry.Port,
++			Target: srvName,
++		})
++	}
++	AppendHost(msg, entry, ip, false)
++}
++
++// AppendHost adds the instance host's A record (as an answer or as extra).
++func AppendHost(msg *dns.Msg, entry *ServiceEntry, ip net.IP, answer bool) {
++	rr := &dns.A{
++		Hdr: dns.RR_Header{Name: entry.name() + ".local.", Rrtype: dns.TypeA, Class: ClassCacheFlush, Ttl: 120},
++		A:   ip,
++	}
++	if answer {
++		msg.Answer = append(msg.Answer, rr)
++	} else {
++		msg.Extra = append(msg.Extra, rr)
++	}
++}
++
+ func (b *Browser) MatchLocalIP(remote net.IP) net.IP {
+ 	for _, ipn := range b.Nets {
+ 		if ipn.Contains(remote) {

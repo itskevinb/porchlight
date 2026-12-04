@@ -1,0 +1,12 @@
+**/node_modules
+**/dist
+**/__pycache__
+.git
+eval
+design
+docs
+data
+recordings
+deploy/ha
+*.log
+.DS_Store

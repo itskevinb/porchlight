@@ -1,0 +1,21 @@
+{
+  "version": "models-1",
+  "files": [
+    {"name": "rfdetr-nano-int8.xml", "size": 1609087, "sha256": "da9d4fe6bbb2a85cc3b041cecca5f0dd3108d6ce78308f77422957dca30776d8", "for": "detect"},
+    {"name": "rfdetr-nano-int8.bin", "size": 28608696, "sha256": "8a5b3186100c4575b805a73adca4b53aba4d80ffed31aed424b200b8eec1b712", "for": "detect"},
+    {"name": "clip-image.xml", "size": 451155, "sha256": "b27170238187a2081cb79246231837900820572064f15bdff1e9098f8f7967e7", "for": "search"},
+    {"name": "clip-image.bin", "size": 175698600, "sha256": "8bd2feae68855a1d448a47e4757be95129366c72bc1efa31b8d115ca04895da1", "for": "search"},
+    {"name": "clip-text.xml", "size": 542350, "sha256": "9caed71e057b62f1bd536281ae5f1a38156ffe54fce3eff5576fec2ca354d1f5", "for": "search"},
+    {"name": "clip-text.bin", "size": 126868274, "sha256": "309b98e612cd711078b82c46e1bab01d7f1a4a8c9bdd9d1fd3020f94eccf287c", "for": "search"},
+    {"name": "face_detection_yunet_2023mar.onnx", "size": 232589, "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4", "for": "search"},
+    {"name": "face_recognition_sface_2021dec.onnx", "size": 38696353, "sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79", "for": "search"},
+    {"name": "yamnet.xml", "size": 97731, "sha256": "0c0126c0f8a6d9f5bb84611a21c6e0479fc7fc14ba854d3ae5fab26e3c323c76", "for": "sound"},
+    {"name": "yamnet.bin", "size": 14961720, "sha256": "75a24248ad4efcda7ac109f462a42a43119d600b6f97542a4dc52d85a82a8e2b", "for": "sound"}
+  ],
+  "sources": {
+    "rfdetr-nano-int8": "RF-DETR Nano (Roboflow, Apache-2.0), exported to ONNX and quantised to INT8 with OpenVINO NNCF (eval/bench). Same file as the reference install.",
+    "clip": "OpenCLIP ViT-B/32 laion2b_s34b_b79k (LAION, MIT), image and text towers exported to OpenVINO FP16 (deploy/README.md, Visual search).",
+    "faces": "OpenCV Zoo face_detection_yunet 2023mar (MIT) and face_recognition_sface 2021dec (Apache-2.0), unchanged ONNX files from github.com/opencv/opencv_zoo.",
+    "yamnet": "YAMNet (Google, Apache-2.0), the float Keras weights storage.googleapis.com/audioset/yamnet.h5 (sha256 13c3308955bbfaef262f175ac9c40e47b134573a93984f009220dd7cc12a1744) built into OpenVINO FP32 by services/models/yamnet_to_openvino.py with OpenVINO 2026.4.1 (the same bytes on every run)."
+  }
+}

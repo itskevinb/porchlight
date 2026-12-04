@@ -1,0 +1,16 @@
+{
+  "port": 8090,
+  "go2rtcUrl": "http://127.0.0.1:1984",
+  "webDir": "/opt/porchlight/apps/web/dist",
+  "stateDir": "/data/app",
+  "detectDir": "/data/detect",
+  "soundDir": "/data/sound",
+  "heardDir": "/data/heard",
+  "aimDir": "/data/aim",
+  "recordingsDir": "/recordings",
+  "search": {"url": "http://search:8092"},
+  "ask": {"timeZone": "UTC"},
+  "notify": {},
+  "auth": {"rpId": "localhost", "origins": ["https://localhost"], "trustProxy": "loopback"},
+  "cameras": []
+}

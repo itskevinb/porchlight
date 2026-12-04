@@ -1,0 +1,313 @@
+import Anthropic from "@anthropic-ai/sdk";
+import { describe, expect, it } from "vitest";
+import type { CameraConfig } from "../src/config.js";
+import type { DescribeInput, DescribeResult, Describer } from "../src/describer.js";
+import { prompt } from "../src/describer.js";
+import type { Moment } from "../src/moments.js";
+import type { MomentSource } from "../src/source.js";
+import { VerdictStore } from "../src/verdicts.js";
+import { createVerifier } from "../src/verifier.js";
+import { memorySource, moment } from "./memory-source.js";
+
+const NOW = 1_800_000_000;
+const cam = (over: Partial<CameraConfig>): CameraConfig => ({
+  id: "x", name: "X", live: { tile: "x", full: "x" }, indoor: false, describe: false, ...over,
+});
+const cameras = [
+  cam({ id: "front_porch", name: "Front porch", describe: true, note: "the front porch" }),
+  cam({ id: "kitchen", name: "Kitchen", indoor: true, describe: true }), // schema refuses this; the verifier must still skip it (rule 7)
+];
+const CAM: Record<string, string> = { porch_cam: "front_porch", panel_cam: "kitchen" };
+const review = (id: string, camera: string, over: Partial<Moment> = {}): Moment =>
+  moment({ id, cameraId: CAM[camera] ?? camera, start: NOW - 600, end: NOW - 590, severity: "alert", objects: ["person"], eventIds: [`ev-${id}`], ...over });
+const source = (moments: Moment[]) => memorySource(moments);
+
+function describer(answer: (i: DescribeInput) => DescribeResult | Error): Describer & { seen: DescribeInput[] } {
+  const seen: DescribeInput[] = [];
+  return {
+    model: "test-model",
+    seen,
+    describe: async (i) => {
+      seen.push(i);
+      const a = answer(i);
+      if (a instanceof Error) throw a;
+      return a;
+    },
+  };
+}
+
+const ok = (is_real: boolean, actual: DescribeResult["actual"] = is_real ? "person" : "object_or_decoration"): DescribeResult => ({
+  is_real, actual, description: " A person walks up the steps. ",
+});
+
+describe("verifier", () => {
+  it("only asks about describe cameras and finished moments, and stores verdicts", async () => {
+    // "b" is ongoing but only 1 s old (no snapshot yet): not eligible yet. Ongoing moments ≥ 3 s old are.
+    const f = source([review("a", "porch_cam"), review("b", "porch_cam", { start: NOW - 1, end: null }), review("c", "panel_cam")]);
+    const store = new VerdictStore(null);
+    const d = describer(() => ok(true));
+    const v = createVerifier({ cameras, source: f, describer: d, store, maxPerHour: 10, now: () => NOW, log: () => {} });
+    expect(await v.tick()).toBe(1);
+    expect(f.asked[0]).toEqual(["front_porch"]);
+    expect(d.seen[0]).toMatchObject({ label: "person", cameraNote: "the front porch" });
+    expect(store.get("a")).toMatchObject({ status: "verified", checked: "person", description: "A person walks up the steps.", model: "test-model" });
+    expect(store.get("b")).toBeUndefined();
+    expect(store.get("c")).toBeUndefined();
+    expect(await v.tick()).toBe(0); // already decided
+  });
+
+  it("never asks Claude about what a camera heard: alarms, glass, barks", async () => {
+    const heard = ["smoke_alarm", "glass_break", "dog_bark"].map((o, i) => review(`h${i}`, "porch_cam", { objects: [o] }));
+    const store = new VerdictStore(null);
+    const d = describer(() => ok(true));
+    const v = createVerifier({ cameras, source: source(heard), describer: d, store, maxPerHour: 10, now: () => NOW, log: () => {} });
+    expect(await v.tick()).toBe(0);
+    expect(d.seen).toEqual([]);
+  });
+
+  it("hushes a rejected detection and marks unclear ones unsure", async () => {
+    const store = new VerdictStore(null);
+    const d = describer((i) => (i.score! > 0.75 ? ok(false) : ok(false, "unclear")));
+    const v = createVerifier({ cameras, source: source([review("aa", "porch_cam"), review("b", "porch_cam")]), describer: d, store, maxPerHour: 10, now: () => NOW, log: () => {} });
+    await v.tick();
+    expect(store.get("aa")?.status).toBe("hushed"); // event "ev-aa" → score 0.81 → rejected
+    expect(store.get("b")?.status).toBe("unsure"); // event "ev-b" → score 0.71 → "unclear"
+  });
+
+  it("respects the hourly budget", async () => {
+    const store = new VerdictStore(null);
+    const reviews = ["a", "b", "c", "d"].map((id) => review(id, "porch_cam"));
+    const v = createVerifier({ cameras, source: source(reviews), describer: describer(() => ok(true)), store, maxPerHour: 2, now: () => NOW, log: () => {} });
+    expect(await v.tick()).toBe(2);
+    expect(await v.tick()).toBe(0);
+    expect(store.size).toBe(2);
+  });
+
+  it("retries transient errors up to 3 attempts, then records failed", async () => {
+    const store = new VerdictStore(null);
+    const transient = new Anthropic.InternalServerError(500, undefined, "boom", new Headers());
+    let t = NOW;
+    const v = createVerifier({ cameras, source: source([review("a", "porch_cam")]), describer: describer(() => transient), store, maxPerHour: 100, now: () => (t += 1), log: () => {} });
+    await v.tick();
+    expect(store.get("a")).toMatchObject({ status: "failed", attempts: 1 });
+    await v.tick();
+    await v.tick();
+    expect(store.get("a")).toMatchObject({ status: "failed", attempts: 3 });
+    expect(await v.tick()).toBe(0);
+  });
+
+  it("does not retry a non-transient error", async () => {
+    const store = new VerdictStore(null);
+    const v = createVerifier({ cameras, source: source([review("a", "porch_cam")]), describer: describer(() => new Error("bad request")), store, maxPerHour: 100, now: () => NOW, log: () => {} });
+    await v.tick();
+    expect(store.get("a")).toMatchObject({ status: "failed", attempts: 3, description: "bad request" });
+  });
+});
+
+describe("order", () => {
+  it("checks an alert on a camera that pushes before older moments elsewhere, and sees moments that start meanwhile", async () => {
+    // 2026-11-24: one call at a time, oldest first, the whole queue per pass: a porch visitor waited behind back-yard checks
+    const cams2 = [{ ...cameras[0], notify: { labels: ["person"] } }, cam({ id: "back_yard", name: "Back yard", describe: true })];
+    const ms = [review("old1", "back_yard", { start: NOW - 300 }), review("old2", "back_yard", { start: NOW - 200 })];
+    const order: string[] = [];
+    const d = describer(() => {
+      if (d.seen.length === 1) ms.push(review("porch", "porch_cam", { start: NOW - 5, end: null })); // arrives during the first call
+      return ok(true);
+    });
+    const v = createVerifier({
+      cameras: cams2, source: source(ms), describer: d, store: new VerdictStore(null), maxPerHour: 10, now: () => NOW, log: () => {},
+      onVerdict: async (m) => void order.push(m.id),
+    });
+    expect(await v.tick()).toBe(3);
+    expect(order).toEqual(["old1", "porch", "old2"]);
+  });
+});
+
+describe("verifier → notifier hook", () => {
+  it("checks an ongoing moment and hands the stored verdict to onVerdict", async () => {
+    const store = new VerdictStore(null);
+    const seen: string[] = [];
+    const v = createVerifier({
+      cameras, source: source([review("live", "porch_cam", { start: NOW - 10, end: null })]),
+      describer: describer(() => ok(true)), store, maxPerHour: 10, now: () => NOW, log: () => {},
+      onVerdict: async (r, cam, verdict) => void seen.push(`${r.id}:${cam.id}:${verdict.status}`),
+    });
+    expect(await v.tick()).toBe(1);
+    expect(seen).toEqual(["live:front_porch:verified"]);
+  });
+});
+
+describe("re-check", () => {
+  it("skips dog moments, then checks once a person walks in, and only once", async () => {
+    const store = new VerdictStore(null);
+    let m: Moment = { id: "m1", cameraId: "front_porch", cameraName: "Front porch", start: NOW - 60, end: null, severity: "detection",
+      reviewed: false, objects: ["dog"], zones: [], title: "Dog", eventIds: ["d"], key: "d" };
+    const src: MomentSource = {
+      list: async () => [m], get: async () => m, markReviewed: async () => {}, media: async () => null,
+      verifyInput: async (x) => ({ key: x.key!, label: x.key === "p" ? "person" : "dog", score: 0.9, frame: Buffer.from(""), closeup: Buffer.from("") }),
+    };
+    const d = describer((i) => ok(true, i.label === "person" ? "person" : "dog"));
+    const v = createVerifier({ cameras, source: src, describer: d, store, maxPerHour: 10, now: () => NOW, log: () => {} });
+    expect(await v.tick()).toBe(0); // a dog-only detection: not worth a call
+    m = { ...m, severity: "alert", objects: ["person", "dog"], eventIds: ["d", "p"], key: "p" };
+    expect(await v.tick()).toBe(1);
+    expect(store.get("m1")).toMatchObject({ checked: "person", track: "p" });
+    m = { ...m, key: "p2" }; // another person scores higher: no new call
+    expect(await v.tick()).toBe(0);
+  });
+
+  it("passes a verdict on again, once, when its moment becomes an alert after it was checked", async () => {
+    // 2026-10-28: the cleaners' car parked first; Claude verified the person 3.5 s before they reached the porch zone
+    const store = new VerdictStore(null);
+    let m: Moment = { id: "m2", cameraId: "front_porch", cameraName: "Front porch", start: NOW - 6, end: null, severity: "detection",
+      reviewed: false, objects: ["person", "car"], zones: [], title: "Person", eventIds: ["c", "p"], key: "p" };
+    const src: MomentSource = {
+      list: async () => [m], get: async () => m, markReviewed: async () => {}, media: async () => null,
+      verifyInput: async (x) => ({ key: x.key!, label: "person", score: 0.9, frame: Buffer.from(""), closeup: Buffer.from("") }),
+    };
+    const seen: string[] = [];
+    const v = createVerifier({
+      cameras, source: src, describer: describer(() => ok(true)), store, maxPerHour: 10, now: () => NOW, log: () => {},
+      onVerdict: async (r, _cam, verdict) => void seen.push(`${r.id}:${r.severity}:${verdict.status}`),
+    });
+    expect(await v.tick()).toBe(1);
+    expect(seen).toEqual(["m2:detection:verified"]);
+    await v.tick(); // still not an alert: nothing more
+    expect(seen).toHaveLength(1);
+    m = { ...m, severity: "alert" };
+    expect(await v.tick()).toBe(0); // no new Claude call
+    expect(seen).toEqual(["m2:detection:verified", "m2:alert:verified"]);
+    await v.tick();
+    expect(seen).toHaveLength(2); // only once
+  });
+});
+
+describe("asking early", () => {
+  it("asks as soon as waitSeconds allows, and checks again when a hushed key is taken over by another track", async () => {
+    // 2026-11-24: the close-up is written once, at confirmation; asking at once only risks a fluke being the first key
+    const store = new VerdictStore(null);
+    let m: Moment = { id: "e1", cameraId: "front_porch", cameraName: "Front porch", start: NOW - 1, end: null, severity: "alert",
+      reviewed: false, objects: ["person"], zones: [], title: "Person", eventIds: ["f"], key: "f" };
+    const src: MomentSource = {
+      list: async () => [m], get: async () => m, markReviewed: async () => {}, media: async () => null,
+      verifyInput: async (x) => ({ key: x.key!, label: "person", score: 0.9, frame: Buffer.from(""), closeup: Buffer.from("") }),
+    };
+    const d = describer(() => ok(d.seen.at(-1) === undefined || m.key !== "f"));
+    const late = createVerifier({ cameras, source: src, describer: d, store, maxPerHour: 10, now: () => NOW, log: () => {} });
+    expect(await late.tick()).toBe(0); // default 3 s: too soon
+    const v = createVerifier({ cameras, source: src, describer: d, store, maxPerHour: 10, now: () => NOW, log: () => {}, waitSeconds: 0 });
+    expect(await v.tick()).toBe(1);
+    expect(store.get("e1")).toMatchObject({ status: "hushed", track: "f", checks: 1 }); // the fluke
+    expect(await v.tick()).toBe(0);
+    m = { ...m, eventIds: ["f", "p"], key: "p" }; // a real person a second later
+    expect(await v.tick()).toBe(1);
+    expect(store.get("e1")).toMatchObject({ status: "verified", track: "p", checks: 2 });
+    m = { ...m, eventIds: ["f", "p", "p2"], key: "p2" }; // verified: no more calls
+    expect(await v.tick()).toBe(0);
+  });
+
+  it("re-checks a moment at most three times", async () => {
+    const store = new VerdictStore(null);
+    let m: Moment = { id: "e2", cameraId: "front_porch", cameraName: "Front porch", start: NOW - 10, end: null, severity: "alert",
+      reviewed: false, objects: ["person"], zones: [], title: "Person", eventIds: ["k0"], key: "k0" };
+    const src: MomentSource = {
+      list: async () => [m], get: async () => m, markReviewed: async () => {}, media: async () => null,
+      verifyInput: async (x) => ({ key: x.key!, label: "person", score: 0.9, frame: Buffer.from(""), closeup: Buffer.from("") }),
+    };
+    const v = createVerifier({ cameras, source: src, describer: describer(() => ok(false)), store, maxPerHour: 100, now: () => NOW, log: () => {} });
+    let calls = 0;
+    for (let i = 1; i <= 6; i++) {
+      calls += await v.tick();
+      m = { ...m, key: `k${i}`, eventIds: [...m.eventIds, `k${i}`] };
+    }
+    expect(calls).toBe(3);
+  });
+
+  const porchMoment = (over: Partial<Moment> = {}): Moment => ({ id: "m1", cameraId: "front_porch", cameraName: "Front porch", start: NOW - 10, end: null,
+    severity: "alert", reviewed: false, objects: ["person"], zones: [], title: "Person", eventIds: ["m1"], key: "m1", ...over });
+  const sourceOf = (get: () => Moment, input = true): MomentSource => ({
+    list: async () => [get()], get: async () => get(), markReviewed: async () => {}, media: async () => null,
+    verifyInput: async (x) => (input ? { key: x.key!, label: "person", score: 0.9, frame: Buffer.from(""), closeup: Buffer.from("") } : null),
+  });
+
+  // CORE-6: verdicts.json on a full disk. The push must still go out and Claude must not be asked again every second.
+  it("pushes even when the verdict can't be saved, and doesn't ask Claude again", async () => {
+    const store = new VerdictStore(null);
+    const set = store.set.bind(store);
+    store.set = (id, v) => {
+      set(id, v); // held in memory (as VerdictStore does before it writes)
+      throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    };
+    const d = describer(() => ok(true));
+    const pushed: string[] = [];
+    const v = createVerifier({ cameras, source: sourceOf(() => porchMoment()), describer: d, store, maxPerHour: 100, now: () => NOW, log: () => {},
+      onVerdict: async (m, _c, x) => void pushed.push(`${m.id}:${x.status}`) });
+    await v.tick();
+    await v.tick();
+    expect(pushed).toEqual(["m1:verified"]);
+    expect(d.seen).toHaveLength(1);
+  });
+
+  // CORE-9: a re-check that fails keeps the earlier verdict instead of writing "failed" over it, and is capped.
+  it("a failed re-check keeps the earlier verdict and stops after three tries", async () => {
+    const store = new VerdictStore(null);
+    let m = porchMoment({ objects: ["person"], key: "a", eventIds: ["a"] });
+    let answer: () => DescribeResult | Error = () => ok(false);
+    const d = describer(() => answer());
+    const v = createVerifier({ cameras, source: sourceOf(() => m), describer: d, store, maxPerHour: 100, now: () => NOW, log: () => {} });
+    await v.tick();
+    expect(store.get("m1")).toMatchObject({ status: "hushed", track: "a" });
+    m = { ...m, key: "b", eventIds: ["a", "b"] };
+    answer = () => new Anthropic.InternalServerError(500, undefined, "boom", new Headers());
+    for (let i = 0; i < 5; i++) await v.tick();
+    expect(d.seen).toHaveLength(1 + 3);
+    expect(store.get("m1")).toMatchObject({ status: "hushed", track: "a", description: "A person walks up the steps.", recheckAttempts: 3 });
+  });
+
+  // CORE-4: an earlier-seen track lands late and the moment's id changes; its verdict follows (no second call).
+  it("moves a verdict to the moment's new id instead of asking Claude again", async () => {
+    const store = new VerdictStore(null);
+    let m = porchMoment({ id: "late", eventIds: ["late"], key: "late" });
+    const d = describer(() => ok(true));
+    const v = createVerifier({ cameras, source: sourceOf(() => m), describer: d, store, maxPerHour: 100, now: () => NOW, log: () => {} });
+    await v.tick();
+    m = { ...m, id: "early", eventIds: ["early", "late"] };
+    expect(await v.tick()).toBe(0);
+    expect(d.seen).toHaveLength(1);
+    expect(store.get("early")).toMatchObject({ status: "verified", track: "late" });
+  });
+
+  // CORE-2: no verdict means no push on these cameras, so what couldn't be checked is counted for an alert rule.
+  it("counts alerts it couldn't check and moments waiting on a spent budget", async () => {
+    const { metrics } = await import("../src/metrics.js");
+    const before = metrics.verifierUnchecked.values.get('camera="front_porch",reason="no_snapshot"') ?? 0;
+    const store = new VerdictStore(null);
+    const v = createVerifier({ cameras, source: sourceOf(() => porchMoment({ id: "n1" }), false), describer: describer(() => ok(true)), store, maxPerHour: 100, now: () => NOW, log: () => {} });
+    await v.tick();
+    expect(metrics.verifierUnchecked.values.get('camera="front_porch",reason="no_snapshot"')).toBe(before + 1);
+
+    const logs: string[] = [];
+    let t = NOW;
+    const moments = ["b1", "b2", "b3"].map((id) => porchMoment({ id, eventIds: [id], key: id }));
+    const src: MomentSource = { ...sourceOf(() => moments[0]), list: async () => moments };
+    const w = createVerifier({ cameras, source: src, describer: describer(() => ok(true)), store: new VerdictStore(null), maxPerHour: 1, now: () => t, log: (x) => logs.push(x) });
+    await w.tick();
+    expect(metrics.verifierBudgetWaiting.values.get("")).toBe(2);
+    for (let i = 0; i < 70; i++) {
+      t += 1;
+      await w.tick();
+    }
+    expect(logs.filter((x) => x.includes("hourly budget")).length).toBe(2); // CORE-16: once a minute, not once ever
+  });
+});
+
+describe("prompt", () => {
+  it("says what the camera covers and never lists look-alikes to ignore in the scene", () => {
+    const p = prompt({ label: "person", score: 0.8, cameraNote: "the front porch" });
+    expect(p).toContain("covering the front porch");
+    expect(p).toContain("shows a person (confidence 0.80)");
+    expect(p).not.toMatch(/\bbox\b/); // "box" read as a cardboard box: a man carrying a parcel was hushed as a package
+    expect(p).toContain("a person carrying a parcel is a person");
+    expect(p).not.toMatch(/halloween|ghost|scarecrow|bbq/i);
+  });
+});

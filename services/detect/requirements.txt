@@ -1,0 +1,4 @@
+# Porchlight detector (the reference install venv /opt/porchlight-venv). Pinned: versions verified on the Iris Xe.
+openvino==2026.4.1
+numpy==2.5.4
+opencv-python-headless==5.0.0.93

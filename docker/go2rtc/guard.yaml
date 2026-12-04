@@ -1,0 +1,19 @@
+# Porchlight's go2rtc guard for the Docker install. Baked into the go2rtc image and loaded last (see compose.yml).
+#
+# go2rtc's API has no sign-in. Here it is reachable two ways: from the app, which shares this container's network
+# (compose: `network_mode: service:go2rtc`), so it arrives on loopback; and from the other Porchlight containers
+# (aim and sound fetch a still frame), which arrive as another host. Patch 0002
+# (docker/go2rtc/patches) gives other hosts only the read paths below; config, restart, exit, HomeKit settings, stream
+# edits, logs and the web UI are loopback only. No path here lets anything dial a URL (src must be a stream name).
+# A test (apps/server/test/go2rtc-config.test.ts) keeps these rules. Port 1984 is never published by compose.
+# Loaded LAST (compose.yml), so nothing before it can loosen it.
+api:
+  listen: ":1984"
+  lan_paths: ["/api/frame.jpeg"]
+
+# exec: sources may only run ffmpeg
+exec:
+  allow_paths: [ffmpeg]
+
+rtsp:
+  listen: ":8554"

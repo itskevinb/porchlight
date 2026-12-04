@@ -1,0 +1,51 @@
+# Porchlight patch 0003: a Go test for the Docker install's guard rules (docker/go2rtc/guard.yaml). Test file only.
+diff --git a/internal/api/lan_docker_test.go b/internal/api/lan_docker_test.go
+new file mode 100644
+index 0000000..79a0e34
+--- /dev/null
++++ b/internal/api/lan_docker_test.go
+@@ -0,0 +1,44 @@
++package api
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++// Porchlight patch 0003: the rule set of the Docker install (docker/go2rtc/guard.yaml). Keep the list in step with it.
++// The app shares go2rtc's network (loopback); the aim and sound containers are other hosts and may only fetch a frame.
++func TestMiddlewareLANDockerRules(t *testing.T) {
++	lan := []string{"/api/frame.jpeg"}
++	h := middlewareLAN(lan, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
++	cases := []struct {
++		remote, method, target string
++		want                   int
++	}{
++		{"172.18.0.5:40000", "GET", "/api/frame.jpeg?src=front_cam", 200},
++		{"172.18.0.5:40000", "HEAD", "/api/frame.jpeg?src=front_cam", 200},
++		{"172.18.0.5:40000", "GET", "/api/frame.jpeg?src=rtsp://10.0.0.5/live", 403},
++		{"172.18.0.5:40000", "POST", "/pair-setup", 403},
++		{"172.18.0.5:40000", "POST", "/pair-verify", 403},
++		{"172.18.0.5:40000", "GET", "/api", 403},
++		{"172.18.0.5:40000", "GET", "/api/streams", 403},
++		{"172.18.0.5:40000", "GET", "/api/config", 403},
++		{"172.18.0.5:40000", "POST", "/api/restart", 403},
++		{"172.18.0.5:40000", "GET", "/api/homekit", 403},
++		{"172.18.0.5:40000", "GET", "/api/stream.mjpeg?src=front_cam", 403},
++		{"172.18.0.5:40000", "GET", "/api/ws?src=front_cam", 403},
++		{"172.18.0.5:40000", "PUT", "/api/streams?src=x&name=y", 403},
++		{"127.0.0.1:40000", "POST", "/api/config", 200},
++		{"127.0.0.1:40000", "POST", "/api/restart", 200},
++		{"127.0.0.1:40000", "GET", "/api/homekit", 200},
++	}
++	for _, c := range cases {
++		r := httptest.NewRequest(c.method, c.target, nil)
++		r.RemoteAddr = c.remote
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, r)
++		if w.Code != c.want {
++			t.Errorf("%s %s from %s: got %d, want %d", c.method, c.target, c.remote, w.Code, c.want)
++		}
++	}
++}

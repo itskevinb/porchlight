@@ -1,0 +1,13 @@
+{
+  "name": "porchlight",
+  "private": true,
+  "type": "module",
+  "workspaces": ["apps/server", "apps/web"],
+  "scripts": {
+    "dev:server": "npm -w apps/server run dev",
+    "dev:web": "npm -w apps/web run dev",
+    "build": "npm -w apps/web run build && npm -w apps/server run build",
+    "test": "npm -w apps/server run test && npm -w apps/web run test",
+    "typecheck": "npm -w apps/server run typecheck && npm -w apps/web run typecheck"
+  }
+}

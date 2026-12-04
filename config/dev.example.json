@@ -1,0 +1,9 @@
+{
+  "port": 8090,
+  "go2rtcUrl": "http://127.0.0.1:1984",
+  "webDir": "../web/dist",
+  "stateDir": "./.dev-state",
+  "recordingsDir": "./.dev-recordings",
+  "detectDir": "./.dev-detect",
+  "cameras": []
+}

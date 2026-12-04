@@ -1,0 +1,2 @@
+# Porchlight search: installed into the detector's venv (/opt/porchlight-venv) on top of services/detect/requirements.txt.
+regex==2026.9.29

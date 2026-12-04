@@ -1,0 +1,174 @@
+# Porchlight: docker compose -f docker/compose.yml up -d   (from the repo, or copy this folder anywhere)
+# Settings: copy .env.example to .env (time zone, where recordings go). Folders next to this file: ./config (written on
+# first start), ./models (detector + search models), and the recordings folder (./recordings unless .env says
+# otherwise: another disk, or a NAS share mounted on this machine). Everything else lives in the `data` volume. Only go2rtc talks to your cameras; the rest reads its
+# restream. Each service has its own memory and process caps (one runaway can't take the box down).
+name: porchlight
+
+# Every Porchlight container starts as root only for entrypoint.sh's first lines (make the data folders, hand them to
+# uid 1000), then runs as uid 1000 with no capabilities left. So root gets just the five it needs for that, nothing can
+# gain privileges later (no-new-privileges: setuid files do nothing), and each service mounts only what it uses:
+# ./config only the app (it writes the starter file) and go2rtc (read-only), the recordings only the app, the recorder
+# and search (read-only, faces). The `data` volume is shared: every service reads the merged config and its own state there.
+x-porchlight: &porchlight
+  image: ${PORCHLIGHT_IMAGE:-ghcr.io/itskevinb/porchlight:latest}  # pulled; `docker compose build` makes it from this repo instead
+  build: { context: .., dockerfile: Dockerfile }
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]  # entrypoint.sh's mkdir/chown/chmod and the switch to uid 1000
+  volumes:
+    - data:/data
+    - ./models:/models:ro
+  environment:
+    TZ: ${TZ:-UTC}
+
+services:
+  # Downloads the detector and search models into ./models once (checksums checked), then exits.
+  models:
+    <<: *porchlight
+    command: ["models"]
+    restart: "no"
+    mem_limit: 256m
+    pids_limit: 32
+    volumes: ["./models:/models"]
+    environment:
+      PORCHLIGHT_MODELS_URL: ${PORCHLIGHT_MODELS_URL:-}  # empty: the image uses the release that matches its own manifest
+
+  go2rtc:
+    # official go2rtc image + Porchlight's patches (mDNS for Apple Home, LAN guard), see docker/go2rtc.Dockerfile
+    image: porchlight-go2rtc:1.9.15
+    build: { context: .., dockerfile: docker/go2rtc.Dockerfile }
+    restart: unless-stopped
+    user: "1000:1000"  # same unprivileged user as the rest (it owns /data/go2rtc and the camera logins)
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    # Configs, in this order: go2rtc's own writable state (HomeKit pairings), yours, the cameras added in the app, and
+    # LAST the guard baked into the image (the API's LAN rules, docker/go2rtc/guard.yaml), so nothing before it can loosen it.
+    # No origin "*": the app's live-view proxy drops the browser's Origin, which go2rtc's same-host check accepts.
+    # The inline config after state.yaml: WebRTC's address on your network. Inside Docker's bridge go2rtc only knows its
+    # container address (which it drops), so Safari and the iPhone, which use WebRTC, fall back to slower HLS unless
+    # PORCHLIGHT_LAN_IP in .env names this machine. Empty = no candidate (HLS). Your go2rtc.yaml can still override it.
+    command: ["go2rtc", "-config", "/data/go2rtc/state.yaml", "-config", "{webrtc: {candidates: ['${PORCHLIGHT_LAN_IP:-}:8555']}}", "-config", "/config/go2rtc.yaml", "-config", "/data/go2rtc/cameras.yaml", "-config", "/etc/porchlight/go2rtc-guard.yaml"]
+    environment:
+      CREDENTIALS_DIRECTORY: /data/credentials  # camera logins, one file each (CAM_<id>_user / _pass)
+    volumes:
+      - data:/data
+      - ./config:/config:ro  # go2rtc writes only its first config (state.yaml, in data)
+    # search's own network (below): the app, inside this container's network, is the only one that reaches it
+    networks: [default, search]
+    # The app runs INSIDE this container's network (see `app`), so this service owns the published ports.
+    ports:
+      # Porchlight's web app and API, IPv4 only: Docker would forward IPv6 visitors through its own proxy, which hides
+      # their address. Behind a reverse proxy on this machine set PORCHLIGHT_LISTEN=127.0.0.1 in .env (only the proxy
+      # reaches it; docker/README.md, "Behind a reverse proxy").
+      - "${PORCHLIGHT_LISTEN:-0.0.0.0}:8090:8090"
+      - "8555:8555/tcp"  # WebRTC live view on your network
+      - "8555:8555/udp"
+      # - "8554:8554"    # RTSP restream for other apps (Home Assistant...), if you want it
+    # The go2rtc API (:1984) has no sign-in and is never published. Only the app (same network namespace = loopback) may
+    # change it; the other containers get read paths only (docker/go2rtc/guard.yaml, Porchlight's patch 0002).
+    mem_limit: 512m
+    pids_limit: 256
+
+  app:
+    <<: *porchlight
+    command: ["app"]
+    # Shares go2rtc's network, so the app reaches go2rtc on 127.0.0.1 and only it may use go2rtc's admin API. go2rtc owns
+    # the network. If go2rtc's container restarts on its own (a crash), the app is left in the dead namespace: it notices
+    # (PORCHLIGHT_EXIT_WITHOUT_NETWORK) and exits, and Docker's restart policy puts it back in the live one.
+    network_mode: "service:go2rtc"
+    volumes:
+      - data:/data
+      - ./config:/config
+      - ./models:/models:ro
+      - ${PORCHLIGHT_RECORDINGS:-./recordings}:/recordings
+    environment:
+      TZ: ${TZ:-UTC}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}            # only if you turn on Home Assistant (mqtt in config/porchlight.json)
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}    # optional; or add the key in Settings → This install
+      PORCHLIGHT_LISTEN: ${PORCHLIGHT_LISTEN:-0.0.0.0}  # where :8090 is published: auth.trustProxy's `gateway` needs 127.0.0.1
+      OFFSITE_KEY_ID: ${OFFSITE_KEY_ID:-}          # only with an "offsite" block in config/porchlight.json (S3 / B2 key)
+      OFFSITE_KEY: ${OFFSITE_KEY:-}
+      PORCHLIGHT_APPLY: inline
+      PORCHLIGHT_EXIT_WITHOUT_NETWORK: "10"  # seconds; see above
+      PORCHLIGHT_RECORDINGS_LABEL: ${PORCHLIGHT_RECORDINGS:-./recordings}  # shown in Settings → This install → Storage
+    depends_on:
+      go2rtc: { condition: service_started, restart: true }  # `docker compose restart go2rtc` restarts the app after it
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    mem_limit: 640m  # privacy-masked clips re-encode (1080p: ~245 MB for that ffmpeg)
+    pids_limit: 64
+
+  recorder:
+    <<: *porchlight
+    command: ["recorder"]
+    depends_on: [app, go2rtc]
+    volumes:
+      - data:/data
+      - ${PORCHLIGHT_RECORDINGS:-./recordings}:/recordings
+    mem_limit: 1g
+    pids_limit: 256
+
+  detect:
+    <<: *porchlight
+    command: ["detect"]
+    depends_on: [app, go2rtc]
+    # Intel iGPU/Arc: uncomment this line. Without it the detector runs on the CPU (same results, slower). The container
+    # joins whichever group owns /dev/dri on your machine by itself (docker/groups.sh): no group id to look up.
+    # devices: ["/dev/dri:/dev/dri"]
+    mem_limit: 1536m
+    pids_limit: 128
+
+  # Smoke and CO alarms heard by cameras with "sound": true (their microphone, through go2rtc). Audio is never kept.
+  sound:
+    <<: *porchlight
+    command: ["sound"]
+    depends_on: [app, go2rtc]
+    mem_limit: 256m
+    pids_limit: 32
+
+  # Glass breaking and barking on cameras with "sounds" (YAMNet, models/yamnet.*: without it this one waits and does
+  # nothing). Its own container so it can never use smoke / CO's memory or pids. Audio is never kept.
+  heard:
+    <<: *porchlight
+    command: ["heard"]
+    depends_on: [app, go2rtc]
+    mem_limit: 512m
+    pids_limit: 96
+
+  # Camera moved or covered: a frame per camera every 5 min compared with the aim its zones were drawn on.
+  aim:
+    <<: *porchlight
+    command: ["aim"]
+    depends_on: [app, go2rtc]
+    mem_limit: 384m
+    pids_limit: 16
+
+  # Visual search and faces. Its HTTP API (:8092) has no sign-in, so it sits alone on an internal network with go2rtc
+  # (whose network the app shares): no other container reaches it, and it has no way out to the internet.
+  search:
+    <<: *porchlight
+    command: ["search"]
+    depends_on: [detect]
+    networks: [search]
+    volumes:
+      - data:/data
+      - ./models:/models:ro
+      - ${PORCHLIGHT_RECORDINGS:-./recordings}:/recordings:ro  # faces read frames from the recordings
+    # Face recognition (a camera option, off by default) runs on the CPU.
+    # devices: ["/dev/dri:/dev/dri"]
+    mem_limit: 2g
+    pids_limit: 64
+
+volumes:
+  data:
+
+networks:
+  default:
+  search:
+    internal: true

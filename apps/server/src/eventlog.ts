@@ -1,0 +1,142 @@
+import { closeSync, openSync, readSync, statSync } from "node:fs";
+import path from "node:path";
+import type { Track } from "./grouping.js";
+
+// Reads the detector's events/YYYY-MM-DD.jsonl (UTC days, append-only). Each file is parsed once and then only its
+// new bytes, so polling every few seconds stays cheap. "start" and "end" records for one id merge into a Track.
+
+interface Rec {
+  type: "start" | "end" | "zones";
+  id: string;
+  camera: string;
+  label: string;
+  start: number;
+  end?: number;
+  score: number;
+  box: [number, number, number, number];
+  zones?: string[];
+  current?: string[];
+  dwelled?: string[];
+  crossed?: string[];
+  snapshot?: string;
+  kind?: string;
+}
+
+interface FileState {
+  offset: number;
+  tail: string; // a partial last line, finished by the next append
+  tracks: Map<string, Track>;
+}
+
+const DAY = 86400;
+export const utcDay = (t: number) => new Date(t * 1000).toISOString().slice(0, 10);
+
+/** Anything that can list tracks: one event folder, or several merged (the detector's and the sound service's). */
+export interface TrackLog {
+  tracks(after: number, before: number): Track[];
+}
+
+export class EventLog implements TrackLog {
+  private files = new Map<string, FileState>();
+  private snapDir: string;
+
+  constructor(private dir: string) {
+    this.snapDir = path.join(dir, "snapshots");
+  }
+
+  /** Tracks that started in [after, before], from the day files that can hold them. */
+  tracks(after: number, before: number): Track[] {
+    const out: Track[] = [];
+    for (let d = Math.floor(after / DAY) * DAY; d <= before; d += DAY) {
+      for (const t of this.day(utcDay(d))) if (t.start >= after && t.start <= before) out.push(t);
+    }
+    return out;
+  }
+
+  private day(name: string): Iterable<Track> {
+    const file = path.join(this.dir, "events", `${name}.jsonl`);
+    let st = this.files.get(name);
+    let size: number;
+    try {
+      size = statSync(file).size;
+    } catch (e) {
+      // Pruned by the detector: its tracks go too, or moments with no snapshot or footage stay listed (CORE-13).
+      // Any other error (a passing EACCES, EIO) keeps what was read.
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+        this.files.delete(name);
+        return [];
+      }
+      return st?.tracks.values() ?? [];
+    }
+    if (!st || size < st.offset) {
+      st = { offset: 0, tail: "", tracks: new Map() };
+      this.files.set(name, st);
+    }
+    if (size > st.offset) {
+      const fd = openSync(file, "r");
+      try {
+        const buf = Buffer.alloc(size - st.offset);
+        readSync(fd, buf, 0, buf.length, st.offset);
+        st.offset = size;
+        const lines = (st.tail + buf.toString("utf8")).split("\n");
+        st.tail = lines.pop() ?? "";
+        for (const line of lines) if (line.trim()) apply(st.tracks, line, this.snapDir);
+      } finally {
+        closeSync(fd);
+      }
+    }
+    return st.tracks.values();
+  }
+}
+
+/** Several event folders read as one (each track keeps its own snapshots folder). */
+export class MergedLog implements TrackLog {
+  private logs: TrackLog[];
+  constructor(...logs: TrackLog[]) {
+    this.logs = logs;
+  }
+  tracks(after: number, before: number): Track[] {
+    return this.logs.flatMap((l) => l.tracks(after, before));
+  }
+}
+
+const merge = (a: string[] | undefined, b: string[] | undefined) => [...new Set([...(a ?? []), ...(b ?? [])])].sort();
+
+function apply(tracks: Map<string, Track>, line: string, snapDir: string) {
+  let r: Rec;
+  try {
+    r = JSON.parse(line) as Rec;
+  } catch {
+    return;
+  }
+  if (!r.id || !r.camera) return;
+  const prev = tracks.get(r.id);
+  if (r.type === "zones") {
+    if (prev) {
+      prev.current = r.current ?? [];
+      if (r.dwelled) prev.dwelled = r.dwelled;
+      // The zones it has been in so far, while it's still there: alert zones and onlyInZones need them now, not at
+      // the track's end (2026-11-24: porch alerts waited for the person to leave, 15-40 s late).
+      prev.zones = [...new Set([...prev.zones, ...(r.zones ?? []), ...(r.current ?? []), ...(r.dwelled ?? [])])].sort();
+      // Lines crossed so far, the same way: a crossing alerts while the track is still open.
+      if (r.crossed?.length) prev.crossed = merge(prev.crossed, r.crossed);
+    }
+    return;
+  }
+  tracks.set(r.id, {
+    id: r.id,
+    camera: r.camera,
+    label: r.label,
+    start: r.start,
+    end: r.type === "end" ? (r.end ?? r.start) : (prev?.end ?? null),
+    score: r.score,
+    box: r.box,
+    zones: r.zones ?? prev?.zones ?? [],
+    current: r.type === "end" ? [] : (r.current ?? prev?.current ?? r.zones ?? []),
+    dwelled: r.dwelled ?? prev?.dwelled ?? [],
+    ...(r.crossed?.length || prev?.crossed?.length ? { crossed: merge(prev?.crossed, r.crossed) } : {}),
+    snapshot: r.snapshot ?? prev?.snapshot,
+    snapDir,
+    ...(r.kind === "sound" ? { kind: "sound" as const } : {}),
+  });
+}
