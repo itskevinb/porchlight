@@ -1021,7 +1021,14 @@ export function createApp(parts: AppParts) {
   const momentsBetween = (after: number, before: number, allowed: Set<string>) => moments({ after, before, limit: ALL }, allowed);
 
   /** Moments with their verdict as the app shows it (Claude's, or a Mark incorrect), without the decorators: presence.ts. */
-  const checkedMoments = async (after: number, before: number) => (await source.list({ after, before, limit: ALL, cameras: config.cameras })).map((m) => checked(m));
+  // verdictTrack: the track Claude's verdict is about, so presence applies it to that track only (a Mark incorrect has none)
+  const checkedMoments = async (after: number, before: number) =>
+    (await source.list({ after, before, limit: ALL, cameras: config.cameras })).map((m) => {
+      const c: Moment & { verdictTrack?: string } = checked(m);
+      const track = c.verdict && !feedback?.hushOf(m.id) ? verdicts?.get(m.id)?.track : undefined;
+      if (track) c.verdictTrack = track;
+      return c;
+    });
 
   // /api/v1 (apiv1.ts): what its routes are built from. Never a face name: every moment and search hit is made
   // with names off, and its Ask has no history tool (history rows name people) and its own hourly cap.

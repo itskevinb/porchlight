@@ -34,7 +34,7 @@ function setup(filters?: ((userId: string, p: NotifyPayload) => boolean)[], publ
   });
   const config = testConfig({
     stateDir: dir,
-    auth: testAuth({ cloudflare: true }), // behind Cloudflare → its proxy, like the reference install (HTTP-5 below)
+    auth: testAuth({ cloudflare: true }), // behind Cloudflare → its proxy, as the reference install was before its tunnel (HTTP-5 below)
     cameras: [camera("back_yard", "Back yard", { live: { tile: "a", full: "b" } }), camera("front_porch", "Front porch", { live: { tile: "c", full: "d" } })],
   });
   const { app } = createApp({ config, source, auth, push: { store, router: push.router, report: push.report } });

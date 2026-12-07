@@ -1,4 +1,4 @@
-import { appendFile, appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
@@ -96,7 +96,6 @@ export class AuditLog {
   private log: (msg: string) => void;
   private queue: string[] = []; // lines with their day: "<day>\t<json>"
   private timer: NodeJS.Timeout | null = null;
-  private writing: Promise<void> = Promise.resolve();
   private sizes = new Map<string, number>(); // bytes per day file, written or queued
   private dropped = new Map<string, number>();
   private failedSizes = new Map<string, number>(); // bytes of signin_failed per day: at most a quarter of the cap
@@ -152,7 +151,7 @@ export class AuditLog {
       if (e.kind === "signin_failed") this.failedSizes.set(day, failed + len);
       this.queue.push(`${day}\t${line}`);
       if (!this.timer) {
-        this.timer = setTimeout(() => void this.flush(), this.flushMs);
+        this.timer = setTimeout(() => this.flushSync(), this.flushMs);
         this.timer.unref();
       }
     } catch (err) {
@@ -198,33 +197,11 @@ export class AuditLog {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
   }
 
-  /** Append what's waiting, off the request path. */
-  flush(): Promise<void> {
-    const byDay = this.take();
-    if (!byDay.size) return this.writing;
-    this.writing = this.writing.then(
-      () =>
-        new Promise<void>((resolve) => {
-          try {
-            this.ensureDir();
-          } catch (err) {
-            this.failed(byDay, err);
-            return resolve();
-          }
-          let left = byDay.size;
-          for (const [day, text] of byDay) {
-            appendFile(path.join(this.dir, `${day}.jsonl`), text, { mode: 0o600 }, (err) => {
-              if (err) this.failed(new Map([[day, text]]), err);
-              else metrics.audit.inc({ result: "written" }, lines(text));
-              if (--left === 0) resolve();
-            });
-          }
-        }),
-    );
-    return this.writing;
-  }
-
-  /** Append what's waiting now (on exit, before a read). An append is a single write: a line in flight isn't lost. */
+  /**
+   * Append what's waiting: from the timer (off the request path), before a read and on exit. The append is synchronous
+   * on purpose: a line is either queued or in its file, never on its way, so a read can't miss it and a stop can't
+   * lose it (an async append did both, 2026-12-04). At most one small append per `flushMs`.
+   */
   flushSync(): void {
     const byDay = this.take();
     if (!byDay.size) return;

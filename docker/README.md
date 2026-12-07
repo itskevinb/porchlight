@@ -151,6 +151,16 @@ Add an `mqtt` block to `config/porchlight.json` (`"url": "mqtt://host:1883"`, `u
 `.env`, then `docker compose up -d`. To remove the entities again set `"enabled": false` in that block and restart
 `app`; deleting the block leaves the retained entities in your broker.
 
+## Doorbell (optional)
+While a person is at one camera (the same Claude-checked presence Home Assistant gets), Porchlight can POST a URL on
+your network with a bearer token: at once when they arrive, then every `repeatSeconds` (5; keep it above the receiver's cooldown and below its hold) while they're there, each
+with a `timeoutSeconds` (5) limit and never waited on. Made for dipping the music in the house when someone is at the
+door. Add `"doorbell": {"url": "http://192.0.2.10:8095/api/doorbell", "camera": "porch_cam"}` to
+`config/porchlight.json` and `DOORBELL_TOKEN=...` to `.env`, then `docker compose up -d`. The app's log says
+`doorbell on (...)` or why it's off; `porchlight_doorbell_rings_total` counts the answers. Failures are logged at most once
+every 10 minutes and only stretch the gap to the next ring (up to 2 minutes, back to the start for the next visit);
+nothing is retried.
+
 ## Network layout
 `app` joins `go2rtc`'s network (`network_mode: service:go2rtc`), so it talks to go2rtc on 127.0.0.1, and that container
 publishes :8090 (the app) and :8555 (WebRTC). go2rtc's API on :1984 is never published; the other containers reach it

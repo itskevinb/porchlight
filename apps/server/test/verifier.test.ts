@@ -5,8 +5,8 @@ import type { DescribeInput, DescribeResult, Describer } from "../src/describer.
 import { prompt } from "../src/describer.js";
 import type { Moment } from "../src/moments.js";
 import type { MomentSource } from "../src/source.js";
-import { VerdictStore } from "../src/verdicts.js";
-import { createVerifier } from "../src/verifier.js";
+import { type Verdict, VerdictStore } from "../src/verdicts.js";
+import { createVerifier, MAX_PERSON_CHECKS, trackVerdictId } from "../src/verifier.js";
 import { memorySource, moment } from "./memory-source.js";
 
 const NOW = 1_800_000_000;
@@ -80,7 +80,7 @@ describe("verifier", () => {
     const v = createVerifier({ cameras, source: source(reviews), describer: describer(() => ok(true)), store, maxPerHour: 2, now: () => NOW, log: () => {} });
     expect(await v.tick()).toBe(2);
     expect(await v.tick()).toBe(0);
-    expect(store.size).toBe(2);
+    expect([...store.entries()].filter(([id]) => !id.startsWith("track:"))).toHaveLength(2); // moments (each person's copy is under track:)
   });
 
   it("retries transient errors up to 3 attempts, then records failed", async () => {
@@ -309,5 +309,127 @@ describe("prompt", () => {
     expect(p).not.toMatch(/\bbox\b/); // "box" read as a cardboard box: a man carrying a parcel was hushed as a package
     expect(p).toContain("a person carrying a parcel is a person");
     expect(p).not.toMatch(/halloween|ghost|scarecrow|bbq/i);
+  });
+});
+
+describe("a person the moment's verdict doesn't cover (PR 81 secondary review)", () => {
+  // a drive-up visit: the car outscores the person and is the key; Claude checked the car only
+  const carVisit = (over: Partial<Moment> = {}): Moment => ({
+    id: "m1", cameraId: "front_porch", cameraName: "Front porch", start: NOW - 20, end: null, severity: "alert", reviewed: false,
+    objects: ["car", "person"], zones: [], title: "Car", eventIds: ["c", "p"], key: "c",
+    alertBy: { car: { track: "c", since: NOW - 20, zones: [] }, person: { track: "p", since: NOW - 3, zones: [] } }, ...over,
+  });
+  function setup(moments: () => Moment[], maxPerHour = 10) {
+    const store = new VerdictStore(null);
+    const src: MomentSource = {
+      list: async () => moments(), get: async () => null, markReviewed: async () => {}, media: async () => null,
+      verifyInput: async (x) => ({ key: x.key!, label: x.key!.startsWith("c") ? "car" : "person", score: 0.9, frame: Buffer.from(""), closeup: Buffer.from("") }),
+    };
+    const d = describer((i) => ok(true, i.label === "person" ? "person" : "car"));
+    const pushed: string[] = [];
+    const v = createVerifier({ cameras, source: src, describer: d, store, maxPerHour, now: () => NOW, log: () => {}, onVerdict: async (m) => void pushed.push(m.id) });
+    return { store, d, v, pushed };
+  }
+
+  it("checks the person under a car's key once, keeps it by track, and pushes nothing for it", async () => {
+    const s = setup(() => [carVisit()]);
+    expect(await s.v.tick()).toBe(2); // the car (the moment), then the person
+    expect(s.d.seen.map((x) => x.label)).toEqual(["car", "person"]);
+    expect(s.store.get("m1")).toMatchObject({ checked: "car", track: "c" });
+    expect(s.store.get(trackVerdictId("p"))).toMatchObject({ status: "verified", checked: "person", track: "p", extra: true });
+    expect(s.pushed).toEqual(["m1"]); // the moment's verdict only
+    expect(await s.v.tick()).toBe(0);
+  });
+
+  it("a person key's verdict is kept for that track too, and its track isn't checked a second time", async () => {
+    const m = carVisit({ objects: ["person", "car"], key: "p" });
+    const s = setup(() => [m]);
+    expect(await s.v.tick()).toBe(1);
+    expect(s.store.get(trackVerdictId("p"))).toMatchObject({ status: "verified", track: "p" });
+    expect(s.store.get(trackVerdictId("p"))?.extra).toBeUndefined();
+  });
+
+  it("at most MAX_PERSON_CHECKS per moment, none for a moment that ended over a minute ago, out of the same hourly budget", async () => {
+    let n = 0;
+    let m = carVisit();
+    const s = setup(() => [m]);
+    s.store.set("m1", { status: "verified", checked: "car", actual: "car", description: "", model: "x", at: NOW, track: "c" });
+    for (let i = 0; i < MAX_PERSON_CHECKS + 2; i++) {
+      const t = `p${i}`;
+      m = { ...m, eventIds: [...m.eventIds, t], alertBy: { ...m.alertBy, person: { track: t, since: NOW - 3, zones: [] } } };
+      n += await s.v.tick();
+    }
+    expect(n).toBe(MAX_PERSON_CHECKS);
+    const ended = setup(() => [carVisit({ end: NOW - 61 })]);
+    ended.store.set("m1", { status: "verified", checked: "car", actual: "car", description: "", model: "x", at: NOW, track: "c" });
+    expect(await ended.v.tick()).toBe(0);
+    const tight = setup(() => [carVisit()], 1);
+    expect(await tight.v.tick()).toBe(1); // the car; the person waits for budget like any check
+    expect(tight.store.get(trackVerdictId("p"))).toBeUndefined();
+  });
+
+  // PR 81 fix check, F1: a person who IS the key but whom the moment's check won't look at again
+  const verdict = (over: Partial<Verdict>): Verdict => ({ status: "verified", checked: "person", actual: "person", description: "", model: "x", at: NOW, ...over });
+
+  it("a second person who outscores a verified first one gets their own check (the moment's check doesn't re-check after a verified person)", async () => {
+    const m = carVisit({ objects: ["person"], key: "p2", eventIds: ["p1", "p2"], alertBy: { person: { track: "p2", since: NOW - 3, zones: [] } } });
+    const s = setup(() => [m]);
+    s.store.set("m1", verdict({ track: "p1" }));
+    expect(await s.v.tick()).toBe(1);
+    expect(s.d.seen).toHaveLength(1);
+    expect(s.store.get(trackVerdictId("p2"))).toMatchObject({ status: "verified", track: "p2", extra: true });
+    expect(s.store.get("m1")).toMatchObject({ track: "p1" }); // the moment's verdict (and its push) untouched
+    expect(s.pushed).toEqual([]);
+    expect(await s.v.tick()).toBe(0);
+  });
+
+  it("a person who takes the key after the moment's checks are used up gets their own check", async () => {
+    const m = carVisit({ objects: ["person", "car"], key: "p" });
+    const s = setup(() => [m]);
+    s.store.set("m1", verdict({ checked: "car", actual: "car", track: "c", checks: 3 }));
+    expect(await s.v.tick()).toBe(1);
+    expect(s.store.get(trackVerdictId("p"))).toMatchObject({ status: "verified", extra: true });
+    // the same after a re-check that failed for good
+    const t = setup(() => [m]);
+    t.store.set("m1", verdict({ status: "hushed", track: "p0", recheckAttempts: 3 }));
+    expect(await t.v.tick()).toBe(1);
+    expect(t.store.get(trackVerdictId("p"))).toMatchObject({ extra: true });
+  });
+
+  it("a person key the moment's check will look at isn't checked twice (no verdict yet, a retry left, or due a re-check)", async () => {
+    const m = carVisit({ objects: ["person", "car"], key: "p" });
+    for (const prior of [undefined, verdict({ status: "failed", attempts: 1 }), verdict({ status: "hushed", track: "p0" }), verdict({ checked: "car", actual: "car", track: "c" })]) {
+      const s = setup(() => [m]);
+      if (prior) s.store.set("m1", prior);
+      expect(await s.v.tick()).toBe(1);
+      expect(s.d.seen).toHaveLength(1);
+      expect(s.store.get("m1")).toMatchObject({ track: "p" }); // the moment's check did it
+      expect(s.store.get(trackVerdictId("p"))?.extra).toBeUndefined();
+    }
+  });
+
+  it("a hush from a person's own check is final for that track (the owner's call: drive-ups like walk-ups): never asked again", async () => {
+    const s = setup(() => [carVisit()]);
+    s.store.set("m1", verdict({ checked: "car", actual: "car", track: "c" }));
+    s.store.set(trackVerdictId("p"), verdict({ status: "hushed", actual: "object_or_decoration", track: "p", extra: true }));
+    expect(await s.v.tick()).toBe(0);
+    expect(s.store.get(trackVerdictId("p"))?.status).toBe("hushed");
+  });
+
+  it("every check is kept by its track too, cars included (a hushed car stays hushed for presence after a person takes the key)", async () => {
+    const s = setup(() => [carVisit()]);
+    await s.v.tick();
+    expect(s.store.get(trackVerdictId("c"))).toMatchObject({ checked: "car", track: "c" });
+  });
+
+  it("a person check waits its turn from when that person turned up, not from its moment's start", async () => {
+    const parked = carVisit({ start: NOW - 3000 });
+    const fresh = carVisit({ id: "m2", start: NOW - 20, objects: ["person"], key: "q", eventIds: ["q"], alertBy: { person: { track: "q", since: NOW - 20, zones: [] } } });
+    const s = setup(() => [parked, fresh]);
+    s.store.set("m1", verdict({ checked: "car", actual: "car", track: "c" }));
+    await s.v.tick();
+    expect(s.d.seen.map((x) => x.label)).toEqual(["person", "person"]);
+    expect(s.store.get("m2")).toBeDefined();
+    expect(Object.keys(Object.fromEntries(s.store.entries()))).toEqual(["m1", "m2", trackVerdictId("q"), trackVerdictId("p")]);
   });
 });

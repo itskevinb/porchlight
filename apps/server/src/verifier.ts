@@ -28,6 +28,18 @@ export interface VerifierOptions {
 
 const MAX_ATTEMPTS = 3;
 const MAX_CHECKS = 3; // per moment, re-checks included
+/** Checks of person tracks the moment's verdict doesn't cover, per moment (on top of MAX_CHECKS). */
+export const MAX_PERSON_CHECKS = 3;
+/** A person track checked after its moment ended matters only to presence's 30 s hold: none later than this. */
+const PERSON_CHECK_AFTER_END_S = 60;
+
+/**
+ * Where a person track's own verdict is kept in the verdict store (beside the moments', which are keyed by moment id):
+ * a copy of the moment's verdict when its key was that person, or a check of a person under another key (a car that
+ * outscored them). Presence reads them (presence.ts `trackVerdict`): a verdict stays with the track Claude looked at,
+ * across key changes and app restarts. Nothing pushes on them.
+ */
+export const trackVerdictId = (track: string) => `track:${track}`;
 
 export function createVerifier(o: VerifierOptions) {
   const now = o.now ?? (() => Date.now() / 1000);
@@ -45,9 +57,9 @@ export function createVerifier(o: VerifierOptions) {
   }
 
   /** Keep a verdict. It is held in memory first, so a failed save (disk full) never blocks the push or re-asks Claude. */
-  function keep(id: string, v: Verdict): void {
+  function keep(id: string, v: Verdict, alsoAs?: string): void {
     try {
-      o.store.set(id, v);
+      o.store.set(id, v, alsoAs); // one write for both (the moment's verdict and its track's copy)
     } catch (err) {
       log(`${id}: verdict kept in memory, saving it failed: ${err instanceof Error ? err.message : err}`);
     }
@@ -86,7 +98,9 @@ export function createVerifier(o: VerifierOptions) {
       const status: Verdict["status"] = res.actual === "unclear" ? "unsure" : res.is_real ? "verified" : "hushed";
       const checks = (recheck ? (prior.checks ?? 1) : 0) + 1;
       const verdict: Verdict = { status, checked: input.label, actual: res.actual, description: res.description.trim(), model: o.describer.model, at: now(), attempts, track: input.key, checks };
-      keep(id, verdict);
+      // kept by track too, whatever the label: presence reads a track's verdict after another track takes the key
+      // (a hushed car stays hushed on the vehicle sensor, a verified person counts at once)
+      keep(id, verdict, trackVerdictId(input.key));
       metrics.verifierChecks.inc({ result: status });
       metrics.verifierLastSuccess.set({}, now());
       // stage timings (measured, not guessed): how long Claude took, and how long after the first sighting it answered
@@ -132,6 +146,53 @@ export function createVerifier(o: VerifierOptions) {
     return m.severity === "alert" && !!m.key && !!v.track && v.track !== m.key && (v.checked !== "person" || v.status === "hushed");
   }
 
+  /**
+   * A person alert track the moment's verdict doesn't cover (it's about another track: a car that outscored them, an
+   * earlier person, a hushed decoration) and that has no verdict of its own: checked once, so presence (the Home
+   * Assistant person sensor, the doorbell) can turn on at Claude's answer instead of after its 5 s wait. Only while
+   * the moment is open or just ended, at most MAX_PERSON_CHECKS per moment, out of the same hourly budget.
+   * A person who is the key is left to the moment's check only when that check will run (no verdict yet, or due() asks
+   * again): a second person who outscores a verified first one, or one who takes the key after the moment's checks are
+   * used up, is never re-checked there, so they get their own (PR 81 fix check, F1).
+   */
+  function personDue(m: Moment): string | null {
+    const a = m.alertBy?.person;
+    if (!a) return null;
+    if (m.end != null && now() - m.end > PERSON_CHECK_AFTER_END_S) return null;
+    if (now() - a.since < (o.waitSeconds ?? 3)) return null;
+    const v = verdictOf(m);
+    if (v && v.status !== "failed" && v.track === a.track) return null;
+    if (a.track === m.key && (!v || (v.status === "failed" && (v.attempts ?? 0) < MAX_ATTEMPTS) || due(m))) return null; // the moment's check covers it
+    const own = o.store.get(trackVerdictId(a.track));
+    if (own && (own.status !== "failed" || (own.attempts ?? 0) >= MAX_ATTEMPTS)) return null;
+    const used = m.eventIds.filter((t) => o.store.get(trackVerdictId(t))?.extra).length;
+    return used < MAX_PERSON_CHECKS ? a.track : null;
+  }
+
+  async function verifyPerson(m: Moment, cam: CameraConfig, track: string): Promise<void> {
+    const vid = trackVerdictId(track);
+    const prior = o.store.get(vid);
+    const attempts = (prior?.status === "failed" ? (prior.attempts ?? 0) : 0) + 1;
+    calls.push(now());
+    const asked = Date.now();
+    try {
+      const input = await o.source.verifyInput({ ...m, key: track });
+      if (!input || input.label !== "person") throw new Error("no snapshot for this person");
+      const res = await o.describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup });
+      const status: Verdict["status"] = res.actual === "unclear" ? "unsure" : res.is_real ? "verified" : "hushed";
+      keep(vid, { status, checked: "person", actual: res.actual, description: res.description.trim(), model: o.describer.model, at: now(), attempts, track, extra: true });
+      metrics.verifierChecks.inc({ result: status });
+      metrics.verifierLastSuccess.set({}, now());
+      log(`${cam.id} ${m.id}: person ${track} (${track === m.key ? "the key, after its moment's check" : `under ${m.objects[0]} key`}) → ${status} (${res.actual}; Claude ${((Date.now() - asked) / 1000).toFixed(1)} s)`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const again = isTransient(err) && attempts < MAX_ATTEMPTS;
+      keep(vid, { status: "failed", checked: "person", actual: "", description: again ? "" : msg.slice(0, 200), model: o.describer.model, at: now(), attempts: again ? attempts : MAX_ATTEMPTS, track, extra: true });
+      metrics.verifierChecks.inc({ result: again ? "retry" : "failed" });
+      log(`${cam.id} ${m.id}: person ${track} ${again ? "hit a transient error, will retry" : "failed"}: ${msg}`);
+    }
+  }
+
   // Verdicts that came in while their moment was still a detection: hand them over again now that it's an alert.
   async function catchUp(moments: Moment[]): Promise<void> {
     for (const [id, at] of notYetAlert) if (now() - at > 600) notYetAlert.delete(id);
@@ -159,13 +220,23 @@ export function createVerifier(o: VerifierOptions) {
       // listed again after every call, so a moment that started meanwhile can go next
       const moments = await o.source.list({ cameras: [...cams.values()], after: now() - (o.lookbackSeconds ?? 6 * 3600), limit: 500 });
       await catchUp(moments);
-      const todo = moments
+      const todo: { m: Moment; person?: string }[] = moments
         // only alerts and people: dog visits and passing cars aren't worth a call each
         .filter((m) => (m.end != null || now() - m.start >= (o.waitSeconds ?? 3)) && m.eventIds.length > 0 && cams.has(m.cameraId))
         .filter((m) => (m.severity === "alert" || m.objects[0] === "person") && !isHeard(m)) // alarms, glass, barks: heard, not seen
         .filter((m) => !tried.has(m.id))
         .filter(due)
-        .sort((a, b) => urgent(a) - urgent(b) || a.start - b.start);
+        .map((m) => ({ m }));
+      // people the moment's verdict doesn't cover (a car's key): their own check, in the same queue and budget
+      for (const m of moments) {
+        if (!cams.has(m.cameraId) || isHeard(m)) continue;
+        const track = personDue(m);
+        if (track && !tried.has(trackVerdictId(track))) todo.push({ m, person: track });
+      }
+      // a person check waits its turn from when that person turned up, not from its moment's start (an hour-long
+      // parked-car moment would otherwise jump ahead of a newer moment's alert)
+      const since = (j: { m: Moment; person?: string }) => (j.person ? (j.m.alertBy?.person?.since ?? j.m.start) : j.m.start);
+      todo.sort((a, b) => urgent(a.m) - urgent(b.m) || since(a) - since(b));
       if (!todo.length) {
         metrics.verifierBudgetWaiting.set({}, 0);
         return done;
@@ -179,9 +250,14 @@ export function createVerifier(o: VerifierOptions) {
         return done;
       }
       metrics.verifierBudgetWaiting.set({}, 0);
-      const m = todo[0];
-      tried.add(m.id);
-      await verifyOne(m, cams.get(m.cameraId)!, verdictOf(m));
+      const { m, person } = todo[0];
+      if (person) {
+        tried.add(trackVerdictId(person));
+        await verifyPerson(m, cams.get(m.cameraId)!, person);
+      } else {
+        tried.add(m.id);
+        await verifyOne(m, cams.get(m.cameraId)!, verdictOf(m));
+      }
       done++;
     }
   }

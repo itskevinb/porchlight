@@ -122,6 +122,10 @@ Both are off until you turn them on.
 - **`/api/v1`:** set `"api": {"enabled": true}`, then make a key in Settings → API and Home Assistant. Keys are shown
   once and stored only as a hash; each has scopes and a camera list, and works only from your network unless you allow
   more. The app serves its own OpenAPI document at `/api/v1/openapi.json`.
+- **Doorbell:** `"doorbell": {"url": "http://192.0.2.10:8095/api/doorbell", "camera": "porch_cam"}` and
+  `DOORBELL_TOKEN=...` in `docker/.env`: while a person is at that camera (the same Claude-checked presence Home
+  Assistant gets) Porchlight POSTs the URL with `Authorization: Bearer <token>`, at once on arrival and every 5 s while
+  they stay. Never waited on, never retried, the token never logged (`docker/README.md`).
 
 ## Security notes
 - **Put it behind HTTPS** if you reach it from outside, and use passkeys or a password plus authenticator code. First

@@ -214,12 +214,14 @@ describe("home check", () => {
     expect(inContainer({ PORCHLIGHT_IN_CONTAINER: "0" }, () => true)).toBe(false);
   });
 
-  // The reference install sits behind Cloudflare → its own reverse proxy: it keeps the visitors' real addresses only
-  // with both settings. Private file: skipped in the public tree.
+  // The reference install sits behind a Cloudflare Tunnel → cloudflared → its own reverse proxy (since 2026-12-03):
+  // the proxy's X-Forwarded-For already carries the visitor's real address and the hop is never a Cloudflare edge, so
+  // Cloudflare's header never applies there. It stays off (on, it only logged "CF-Connecting-IP ... ignored" each
+  // start), and the proxy stays trusted. Private file: skipped in the public tree.
   const REF = path.join(__dirname, "../../../config/porchlight.json");
-  it.skipIf(!existsSync(REF))("the reference install keeps Cloudflare's header on, through its proxy", () => {
+  it.skipIf(!existsSync(REF))("the reference install trusts its proxy, not Cloudflare's header (tunnel)", () => {
     const auth = JSON.parse(readFileSync(REF, "utf8")).auth;
-    expect(auth.cloudflare).toBe(true);
+    expect(auth.cloudflare).toBe(false);
     expect(auth.trustProxy).not.toBe("loopback");
   });
 });

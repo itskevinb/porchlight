@@ -477,3 +477,14 @@ describe("where am I", () => {
     }
   });
 });
+
+describe("checkedMoments (presence's moments)", () => {
+  it("carries the track Claude's verdict is about, so presence applies it to that track only", async () => {
+    const verdicts = new VerdictStore(null);
+    verdicts.set("r1", { status: "hushed", checked: "dog", actual: "object_or_decoration", description: "a toy", model: "x", at: 1, track: "e1" });
+    const { checkedMoments } = createApp({ config, source: memorySource(moments), verdicts });
+    const ms = await checkedMoments(0, 1000);
+    expect(ms.find((m) => m.id === "r1")).toMatchObject({ verdict: { status: "hushed" }, verdictTrack: "e1" });
+    expect(ms.find((m) => m.id === "r2")?.verdictTrack).toBeUndefined();
+  });
+});

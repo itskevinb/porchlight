@@ -86,6 +86,7 @@ services:
     environment:
       TZ: ${TZ:-UTC}
       MQTT_PASSWORD: ${MQTT_PASSWORD:-}            # only if you turn on Home Assistant (mqtt in config/porchlight.json)
+      DOORBELL_TOKEN: ${DOORBELL_TOKEN:-}          # only with a "doorbell" block in config/porchlight.json
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}    # optional; or add the key in Settings → This install
       PORCHLIGHT_LISTEN: ${PORCHLIGHT_LISTEN:-0.0.0.0}  # where :8090 is published: auth.trustProxy's `gateway` needs 127.0.0.1
       OFFSITE_KEY_ID: ${OFFSITE_KEY_ID:-}          # only with an "offsite" block in config/porchlight.json (S3 / B2 key)

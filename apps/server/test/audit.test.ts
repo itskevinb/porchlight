@@ -4,7 +4,7 @@ import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import express from "express";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { AuditLog, auditRoutes, routeOf, upgradeAddress, WATCH_DEDUPE_S, type AuditEntry } from "../src/audit.js";
 import { AuthStore, base32, hashPassword, readCookie, totpAt } from "../src/auth.js";
@@ -46,12 +46,29 @@ describe("audit store", () => {
     expect(statSync(c.dir).mode & 0o777).toBe(0o700);
   });
 
-  it("writes in the background, without the request waiting", async () => {
+  it("writes in the background, without the request waiting", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
     const c = clocked();
     c.log.record({ kind: "settings", user: avery, detail: "PUT /api/setup/site" });
     expect(readdirSync(path.dirname(c.dir))).toEqual([]); // nothing on disk yet
-    await c.log.flush();
+    vi.advanceTimersByTime(1000);
     expect(readFileSync(path.join(c.dir, "2026-11-27.jsonl"), "utf8")).toContain("PUT /api/setup/site");
+  });
+
+  it("once the timer has fired, a read right behind it misses nothing and repeats nothing (a deploy failure, 2026-12-04)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const c = clocked();
+    const details = () => c.log.read({}).events.map((e) => e.detail);
+    c.log.record({ kind: "settings", user: avery, detail: "first" });
+    vi.advanceTimersByTime(1000); // no await after this: whatever the timer started hasn't had a turn
+    c.at(T0 + 2);
+    c.log.record({ kind: "settings", user: avery, detail: "second" });
+    expect(details()).toEqual(["second", "first"]);
+    vi.useRealTimers();
+    await new Promise((r) => setTimeout(r, 50)); // a write left behind would land now
+    expect(details()).toEqual(["second", "first"]);
   });
 
   it("starts a new file each UTC day and keeps `days` of them, by file name", () => {
@@ -229,6 +246,12 @@ const CAM_USER = "camlogin_never_logged";
 const CAM_HOST = "192.0.2.77";
 const PASSWORD_HASH = hashPassword(PASSWORD); // scrypt is slow on purpose: once
 const code = (t = Date.now() / 1000) => totpAt(SECRET, Math.floor(t / 30));
+/** Stops the wall clock for this test and returns it: a code made for `t - 30` is refused once a 30 s step ends. */
+function frozenNow() {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => void vi.useRealTimers());
+  return Date.now() / 1000;
+}
 
 async function serveApp() {
   const dir = tmp("app");
@@ -321,10 +344,10 @@ const short = (e: { kind: string; user: { name: string } | null; camera?: string
 
 describe("audit hooks", { timeout: 30_000 }, () => {
   it("sign-in with a password, a failed one, a peer's, and signing out", async () => {
+    const t = frozenNow();
     const s = await serveApp();
     try {
       s.user("jo", false);
-      const t = Date.now() / 1000;
       const ok = await s.call("POST", "/api/auth/login", { name: "jo", password: PASSWORD, code: code(t) });
       expect(ok.status).toBe(200);
       const cookie = (ok.headers.get("set-cookie") ?? "").split(";")[0];
@@ -434,10 +457,10 @@ describe("audit hooks", { timeout: 30_000 }, () => {
 
 describe("no secrets in the audit log (rule: audit-secrets)", { timeout: 30_000 }, () => {
   it("passwords, codes, invite / session / presence tokens, camera logins and addresses never reach a file", async () => {
+    const t = frozenNow();
     const s = await serveApp();
     try {
       const avery = s.user("avery", true);
-      const t = Date.now() / 1000;
       const secrets: string[] = [PASSWORD, PRESENCE, CAM_PASSWORD, CAM_USER, CAM_HOST, SECRET, avery.cookie.split("=")[1]];
       // sign-in with a password and a code (and a failed one with a code)
       const c1 = code(t - 30);

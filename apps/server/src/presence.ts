@@ -75,7 +75,11 @@ export type PresenceEvent =
   | { type: "alarm"; at: number; camera: string; kind: AlarmKind; state: KindState };
 
 /** What a moment needs here: its verdict (feedback hushes included) and what its key detection is. */
-export type PresenceMoment = Pick<Moment, "id" | "cameraId" | "severity" | "objects" | "end" | "verdict" | "eventIds">;
+export type PresenceMoment = Pick<Moment, "id" | "cameraId" | "severity" | "objects" | "end" | "verdict" | "eventIds"> & {
+  /** The track Claude's moment verdict is about (absent for a Mark incorrect, which covers the key's label). */
+  verdictTrack?: string;
+};
+export type TrackVerdict = "verified" | "hushed" | "unsure";
 
 export interface PresenceOptions {
   cameras: CameraConfig[];
@@ -86,6 +90,8 @@ export interface PresenceOptions {
   moments: (after: number, before: number) => Promise<PresenceMoment[]>;
   /** Does Claude check this camera's moments (key on, describe, outdoor)? */
   claudeChecks: (c: CameraConfig) => boolean;
+  /** Claude's verdict on one person track (verifier.ts keeps them by track, across key changes and restarts). */
+  trackVerdict?: (trackId: string) => TrackVerdict | undefined;
   /** Camera health rows (health.ts) and paused cameras (pause.json); both optional. */
   health?: () => { id: string; state: string }[];
   paused?: () => Set<string>;
@@ -149,18 +155,20 @@ export function createPresence(o: PresenceOptions) {
   }
 
   /**
-   * The gate for one track of a moment: Claude's verdict covers the detection it checked (the moment's key label); a
-   * hushed verdict (or a Mark incorrect) never counts. Undecided on a camera and moment Claude checks: wait, up to the
-   * timeout from when the track first counted.
+   * The gate for one track of a moment. A verdict covers only the track Claude looked at: the moment's verdict its
+   * `verdictTrack` (a Mark incorrect, which has none, the key's label), else that track's own verdict (verifier.ts keeps
+   * one per person track: the key's when it was a person, or a check of a person under another key, like a car). Never
+   * one borrowed from another track (PR 81 secondary review). A hushed one never counts. Undecided on a camera Claude
+   * checks (the key, or any person): wait up to the timeout from when the track first counted, then `no_answer`.
    */
   function gate(c: CameraConfig, m: PresenceMoment, t: Track, at: number): Check | "hushed" | "waiting" {
     const keyLabel = m.objects[0];
-    if (t.label === keyLabel && m.verdict) {
-      if (m.verdict.status === "hushed") return "hushed";
-      if (m.verdict.status === "verified") return "verified";
-      if (m.verdict.status === "unsure") return "unsure";
-    }
-    const willCheck = o.claudeChecks(c) && t.label === keyLabel && (m.severity === "alert" || keyLabel === "person") && !isHeard(m);
+    const v = m.verdict?.status;
+    const covers = m.verdictTrack ? m.verdictTrack === t.id : t.label === keyLabel;
+    const decided = (covers && (v === "hushed" || v === "verified" || v === "unsure") ? v : null) ?? o.trackVerdict?.(t.id) ?? null;
+    if (decided) return decided;
+    const willCheck =
+      o.claudeChecks(c) && !isHeard(m) && (t.label === keyLabel ? m.severity === "alert" || keyLabel === "person" : t.label === "person");
     if (!willCheck) return "not_checked";
     const since = eligible.get(t.id) ?? at;
     eligible.set(t.id, since);

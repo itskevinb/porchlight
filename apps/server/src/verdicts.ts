@@ -13,6 +13,7 @@ export interface Verdict {
   track?: string; // the detection that was checked (MomentSource VerifyInput.key)
   checks?: number; // Claude calls that ended in a verdict for this moment (re-checks are capped)
   recheckAttempts?: number; // failed re-checks since the last good verdict (a failed re-check keeps that verdict)
+  extra?: true; // a person track's own check (verifier.ts trackVerdictId), not a moment's
 }
 
 const KEEP_SECONDS = 30 * 86400;
@@ -30,8 +31,10 @@ export class VerdictStore {
     return this.map.get(id);
   }
 
-  set(id: string, v: Verdict): void {
+  /** Stores v under id (and alsoAs, when given), with one write of the file. */
+  set(id: string, v: Verdict, alsoAs?: string): void {
     this.map.set(id, v);
+    if (alsoAs) this.map.set(alsoAs, v);
     this.save();
   }
 

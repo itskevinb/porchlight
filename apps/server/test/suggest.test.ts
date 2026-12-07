@@ -3,7 +3,7 @@ import type { CameraConfig } from "../src/config.js";
 import type { Track } from "../src/grouping.js";
 import type { NotifyPayload } from "../src/notifier.js";
 import { areaAround, createSuggestions, groupByPlace, insideFraction, SuggestionStore } from "../src/suggest.js";
-import type { Verdict } from "../src/verdicts.js";
+import { type Verdict, VerdictStore } from "../src/verdicts.js";
 import { ZoneStore, type Zone } from "../src/zones.js";
 
 const NOW = 1_800_000_000;
@@ -19,7 +19,7 @@ const verdict = (track: string, status: Verdict["status"]): Verdict => ({
   status, checked: "person", actual: status === "hushed" ? "object_or_decoration" : "person", description: `${status} ${track}`, model: "claude-haiku-5-5", at: NOW, track,
 });
 
-function setup(tracks: Track[], verdicts: Verdict[], zones: Zone[] = []) {
+function setup(tracks: Track[], verdicts: Verdict[], zones: Zone[] = [], kept?: VerdictStore) {
   const zs = new ZoneStore(null);
   zs.set("front_porch", zones);
   const sent: [string, NotifyPayload][] = [];
@@ -28,7 +28,7 @@ function setup(tracks: Track[], verdicts: Verdict[], zones: Zone[] = []) {
   const s = createSuggestions({
     store,
     log: { tracks: (after, before) => tracks.filter((t) => t.start >= after && t.start <= before) },
-    verdicts: { entries: () => verdicts.map((v) => [v.track!, v] as [string, Verdict]) },
+    verdicts: kept ?? { entries: () => verdicts.map((v) => [v.track!, v] as [string, Verdict]) },
     zones: zs,
     cameras: [{ id: "front_porch", name: "Front porch" } as CameraConfig],
     snapDir: "/nonexistent",
@@ -74,6 +74,23 @@ describe("ignore-area suggestions", () => {
     const unsure = repeats("u", SKELETON, 6);
     const x = setup([...old, ...unsure], [...old.map((t) => verdict(t.id, "hushed")), ...unsure.map((t) => verdict(t.id, "unsure"))]);
     expect(await x.s.tick()).toEqual([]);
+  });
+
+  it("reads the per-track verdicts too (PR 81): people hushed by their own check under a car's key count, once each", async () => {
+    // what verifier.ts stores: the moment's verdict (about the car), its track copy, and the person's own check
+    const people = repeats("p", PUMPKIN, 5);
+    const store = new VerdictStore(null);
+    people.forEach((t, i) => {
+      const car = { ...verdict(`c${i}`, "verified"), checked: "car", actual: "car" };
+      store.set(`m${i}`, car, `track:c${i}`);
+      store.set(`track:${t.id}`, { ...verdict(t.id, "hushed"), extra: true });
+    });
+    const x = setup(people, [], [], store);
+    expect((await x.s.tick()).map((m) => m.count)).toEqual([5]);
+    // a person their own check verified at that spot holds it back like any verified one
+    store.set("track:real", { ...verdict("real", "verified"), extra: true });
+    const w = setup([...people, track("real", PUMPKIN, NOW - 7200)], [], [], store);
+    expect(await w.s.tick()).toEqual([]);
   });
 
   it("never suggests where Claude verified a real one in the last 14 days", async () => {

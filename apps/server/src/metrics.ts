@@ -65,6 +65,7 @@ export const metrics = {
   mqttConnected: fam("porchlight_mqtt_connected", "gauge", "1 while connected to the MQTT broker for Home Assistant, 0 while not (absent while that link is off)"), // PorchlightMqttDown
   mqttPublished: fam("porchlight_mqtt_published_total", "counter", "MQTT messages by result (sent; dropped = not connected or the socket is backed up)", ["sent", "dropped"]),
   apiRequests: fam("porchlight_api_requests_total", "counter", "/api/v1 requests by result (ok, unknown_key, refused = scope, camera or network, limited)", ["ok", "unknown_key", "refused", "limited"]),
+  doorbellRings: fam("porchlight_doorbell_rings_total", "counter", "Doorbell rings by result (rung, too_fast = 429, failed) and status (202, 2xx, 401, 403, 429, 502, 503, other, timeout, network)"),
   cameraHealth: fam("porchlight_camera_health", "gauge", "1 on each camera's current health state (health.ts: ok, offline, covered, dark, blurry, moved, lost, unknown), 0 on the others"),
 };
 

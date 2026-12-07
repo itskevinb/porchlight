@@ -201,6 +201,149 @@ describe("presence: a person at the front door", () => {
   });
 });
 
+describe("presence: a verdict covers only the track Claude looked at (PR 81 reviews)", () => {
+  // Porch alerts are person and car in one moment; a parked car can outscore the person and become the key, and the key
+  // can flip back and forth as scores change. The moment's verdict is about one track (verdictTrack); a person's own
+  // verdict (the verifier keeps one per person track: a copy when they were the key, or a check under a car's key)
+  // comes from trackVerdict. Nothing is borrowed from another track.
+  function mixed(o: { key: () => string; verdict: () => V; verdictTrack?: () => string | undefined; own?: Record<string, "verified" | "hushed" | "unsure"> }) {
+    const w = { now: T0, tracks: [] as Track[], own: { ...(o.own ?? {}) } };
+    const make = () =>
+      createPresence({
+        cameras: [porch],
+        zones: zones(),
+        tracks: () => w.tracks,
+        moments: async () => [
+          {
+            id: "m", cameraId: "front_porch", end: null, eventIds: w.tracks.map((t) => t.id), severity: "alert", verdict: o.verdict(), verdictTrack: o.verdictTrack?.(),
+            objects: [o.key(), ...w.tracks.map((t) => t.label).filter((l) => l !== o.key())],
+          },
+        ],
+        claudeChecks: () => true,
+        trackVerdict: (id) => w.own[id],
+        holdSeconds: 30,
+        verifyTimeoutSeconds: 5,
+        now: () => w.now,
+        log: () => {},
+      });
+    let p = make();
+    const at = (t: number) => ((w.now = T0 + t), p.tick());
+    const person = () => p.state()[0].person;
+    const restart = () => void (p = make());
+    return { w, at, person, restart };
+  }
+  const car = track("car", { label: "car", zones: ["zone_1"], dwelled: ["zone_1"], score: 0.95 });
+  const carOk: V = { status: "verified", actual: "car", description: "a parked car" };
+  const carHushed: V = { status: "hushed", actual: "object_or_decoration", description: "a car-shaped shadow" };
+
+  it("under a car's key, a person turns on as soon as their own check verifies them (not after the 5 s wait)", async () => {
+    const s = mixed({ key: () => "car", verdict: () => carOk, verdictTrack: () => "car" });
+    s.w.tracks.push(car, track("p", { score: 0.7 }));
+    await s.at(0);
+    await s.at(1.5);
+    expect(s.person().on).toBe(false); // the car's verdict says nothing of the person
+    s.w.own.p = "verified"; // the verifier's check of the person, ~2 s in
+    await s.at(2);
+    expect(s.person()).toMatchObject({ on: true, check: "verified", since: T0 + 2 });
+  });
+
+  it("under a car's key with no answer for the person, the 5 s fallback (no_answer)", async () => {
+    const s = mixed({ key: () => "car", verdict: () => carOk, verdictTrack: () => "car" });
+    s.w.tracks.push(car, track("p", { score: 0.7 }));
+    await s.at(0);
+    await s.at(4.9);
+    expect(s.person().on).toBe(false);
+    await s.at(5);
+    expect(s.person()).toMatchObject({ on: true, check: "no_answer" });
+  });
+
+  it("a person who takes the key from a verified car is not verified on the car's verdict", async () => {
+    let key = "car";
+    const s = mixed({ key: () => key, verdict: () => carOk, verdictTrack: () => "car" });
+    s.w.tracks.push(car);
+    await s.at(0);
+    s.w.tracks.push(track("p", { start: T0 + 1, score: 0.99 }));
+    key = "person"; // outscores the car; the re-check hasn't answered yet
+    await s.at(1);
+    await s.at(3);
+    expect(s.person().on).toBe(false);
+    await s.at(6);
+    expect(s.person()).toMatchObject({ on: true, check: "no_answer" });
+  });
+
+  it("a car's hush never sticks to a person, even when the key flips back to the car", async () => {
+    let key = "car";
+    const s = mixed({ key: () => key, verdict: () => carHushed, verdictTrack: () => (key === "car" ? "car" : "car") });
+    s.w.tracks.push(car);
+    await s.at(0);
+    s.w.tracks.push(track("p", { start: T0 + 1, score: 0.99 }));
+    key = "person";
+    await s.at(1);
+    s.w.own.p = "verified"; // the re-check about the person
+    await s.at(3);
+    expect(s.person()).toMatchObject({ on: true, check: "verified" });
+    key = "car"; // scores change on every record
+    for (const t of [8, 30, 120]) {
+      await s.at(t);
+      expect(s.person(), `at ${t} s`).toMatchObject({ on: true, check: "verified" });
+    }
+  });
+
+  it("a person Claude hushed stays hushed when a car takes the key, and after a restart", async () => {
+    let key = "person";
+    let v: V = hushed;
+    let vt = "p";
+    const s = mixed({ key: () => key, verdict: () => v, verdictTrack: () => vt, own: { p: "hushed" } });
+    s.w.tracks.push(track("p"));
+    await s.at(0);
+    expect(s.person().on).toBe(false);
+    s.w.tracks.push(car);
+    key = "car";
+    v = carOk;
+    vt = "car";
+    for (const t of [1, 6, 30]) {
+      await s.at(t);
+      expect(s.person().on, `at ${t} s`).toBe(false);
+    }
+    s.restart();
+    for (const t of [31, 37, 90]) {
+      await s.at(t);
+      expect(s.person().on, `after the restart, at ${t} s`).toBe(false);
+    }
+  });
+
+  it("a verified person keeps counting as verified after a car takes the key", async () => {
+    let key = "person";
+    const s = mixed({ key: () => key, verdict: () => (key === "person" ? verified : undefined), verdictTrack: () => (key === "person" ? "p" : undefined), own: { p: "verified" } });
+    s.w.tracks.push(track("p"));
+    await s.at(0);
+    expect(s.person()).toMatchObject({ on: true, check: "verified" });
+    s.w.tracks.push(car);
+    key = "car";
+    await s.at(1);
+    expect(s.person()).toMatchObject({ on: true, check: "verified" });
+  });
+
+  it("a second person under a hushed decoration's verdict isn't hushed by it (strictly by track)", async () => {
+    const s = mixed({ key: () => "person", verdict: () => hushed, verdictTrack: () => "skeleton" });
+    s.w.tracks.push(track("skeleton", { score: 0.95 }), track("p", { start: T0 + 1, score: 0.8 }));
+    await s.at(1);
+    expect(s.person().on).toBe(false);
+    s.w.own.p = "verified";
+    await s.at(2);
+    expect(s.person()).toMatchObject({ on: true, check: "verified" });
+  });
+
+  it("a Mark incorrect (no track) still hushes the key's label", async () => {
+    const s = mixed({ key: () => "person", verdict: () => ({ status: "hushed", actual: "marked_incorrect", description: "" }) });
+    s.w.tracks.push(track("p"));
+    for (const t of [0, 6, 30]) {
+      await s.at(t);
+      expect(s.person().on).toBe(false);
+    }
+  });
+});
+
 describe("presence after a restart", () => {
   it("rebuilds from the log: a verified person still there is on, quietly (no arrived replayed)", async () => {
     const s = setup({ tracks: [track("a", { start: T0 - 20 })], verdicts: { a: verified } });

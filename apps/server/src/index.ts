@@ -10,7 +10,7 @@ import { VerdictStore } from "./verdicts.js";
 import { claudeDescriber, claudeMatcher } from "./describer.js";
 import { createWatcher, WatchStore, watchRoutes } from "./watches.js";
 import { createRecap, RecapStore } from "./recap.js";
-import { createVerifier } from "./verifier.js";
+import { createVerifier, trackVerdictId } from "./verifier.js";
 import { createNotifier } from "./notifier.js";
 import { claudeAsker, createAsk } from "./asker.js";
 import { searchClient } from "./search.js";
@@ -52,6 +52,7 @@ import { createUnusual, UnusualStore } from "./unusual.js";
 import { createPresence } from "./presence.js";
 import { readPause } from "./health.js";
 import { createHomeAssistant, type HomeAssistant } from "./homeassistant.js";
+import { createDoorbell, doorbellPlan } from "./doorbell.js";
 import { apiKeyRoutes, ApiKeyStore } from "./apikeys.js";
 import { apiV1 } from "./apiv1.js";
 import { ALARM_LABELS, HEARD_LABELS, type Moment } from "./moments.js";
@@ -416,18 +417,22 @@ const recap = createRecap({
   publicUrl: notifyUrl,
 });
 
-// Who is at each camera now (presence.ts): for Home Assistant (mqtt) and /api/v1 (api), only when one of them is on.
+// Who is at each camera now (presence.ts): for Home Assistant (mqtt), /api/v1 (api) and the doorbell, only when one of them is on.
 // Claude-gated: a moment Claude will check waits for its verdict (verifyTimeoutSeconds at most); a hushed one never counts.
 let checkedMoments: ((after: number, before: number) => Promise<Moment[]>) | undefined;
 const pauseFile = process.env.PORCHLIGHT_PAUSE ?? path.join(config.stateDir, "pause.json");
 const presence =
-  config.mqtt || config.api?.enabled
+  config.mqtt || config.api?.enabled || config.doorbell
     ? createPresence({
         cameras: config.cameras,
         zones,
         tracks: (after, before) => eventLog.tracks(after, before),
         moments: (after, before) => (checkedMoments ? checkedMoments(after, before) : Promise.resolve([])),
         claudeChecks: (c) => claudeOn && claudeMaySee(c),
+        trackVerdict: (id) => {
+          const v = verdicts.get(trackVerdictId(id));
+          return v && v.status !== "failed" ? v.status : undefined;
+        },
         health: () => health.rows(),
         paused: () => readPause(pauseFile, Date.now() / 1000),
         holdSeconds: config.presence.holdSeconds,
@@ -580,6 +585,15 @@ if (presence) {
       ready,
     });
     console.log(`home assistant link ${config.mqtt.enabled ? "on" : "removing its entities"} (${config.mqtt.url.replace(/^mqtts?:\/\//, "")}, publish-only)`);
+  }
+  // Doorbell (doorbell.ts): a POST to the house while a person is at the front door; fire-and-forget, token never logged
+  if (config.doorbell) {
+    const token = credential("DOORBELL_TOKEN");
+    const plan = doorbellPlan(config.doorbell, config.cameras, token);
+    if (plan.on && token) {
+      createDoorbell({ presence, camera: config.doorbell.camera, url: config.doorbell.url, token, repeatSeconds: config.doorbell.repeatSeconds, timeoutSeconds: config.doorbell.timeoutSeconds }).start();
+      console.log(`doorbell on (${config.doorbell.camera} person → ${new URL(config.doorbell.url).host}, again every ${config.doorbell.repeatSeconds} s while there)`);
+    } else if (!plan.on) console.log(`doorbell off (${plan.why})`);
   }
   console.log(`presence on (hold ${config.presence.holdSeconds} s, Claude wait ${config.presence.verifyTimeoutSeconds} s); /api/v1 ${apiKeys ? "on" : "off"}`);
 }

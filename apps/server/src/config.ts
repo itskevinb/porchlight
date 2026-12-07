@@ -215,7 +215,7 @@ const Config = z.object({
     .refine((u) => u.minHistoryDays <= u.windowDays, { message: "unusual.minHistoryDays can't be more than windowDays" })
     .optional(),
   // Who is at each camera right now (presence.ts, docs/api-design.md): person / vehicle / animal present or clear, gated
-  // by Claude's verdict where Claude checks. Feeds Home Assistant (mqtt) and /api/v1; runs only when one of them is on.
+  // by Claude's verdict where Claude checks. Feeds Home Assistant (mqtt), /api/v1 and the doorbell; runs only when one of them is on.
   // holdSeconds: "clear" waits this long after the last track ends (the detector writes the end 6 s after the last
   // sighting); verifyTimeoutSeconds: no verdict that long after a track counts = present anyway, marked not verified.
   presence: z
@@ -235,6 +235,21 @@ const Config = z.object({
       // Smoke / CO as binary sensors on cameras with "sound" (an extra signal: Porchlight's urgent push stays the real
       // path). Off until set; turning it off again clears those entities at the next connect.
       alarms: z.boolean().default(false),
+    })
+    .optional(),
+  // Doorbell (doorbell.ts): while a person is at `camera` (presence.ts: Claude-gated, like Home Assistant's), POST `url`
+  // with the bearer token from the credential DOORBELL_TOKEN (systemd: the file TOKEN in the folder credentials/doorbell),
+  // at once on arrival and every repeatSeconds (5) while they're there. Fire-and-forget, timeoutSeconds each. Absent = off.
+  doorbell: z
+    .object({
+      url: z
+        .string()
+        .url()
+        .refine((u) => /^https?:$/.test(new URL(u).protocol) && !new URL(u).username && !new URL(u).password, "doorbell.url is http(s)://host[:port]/path, no login in it"),
+      camera: z.string().regex(/^[A-Za-z0-9_-]+$/),
+      // above the receiver's cooldown, below its hold (the reference receiver: cooldown 3 s, hold 10 s)
+      repeatSeconds: z.number().min(2).max(300).default(5),
+      timeoutSeconds: z.number().min(1).max(30).default(5),
     })
     .optional(),
   // The documented API, /api/v1 (apiv1.ts, apikeys.ts): admins make keys in Settings → API and Home Assistant. Absent =
