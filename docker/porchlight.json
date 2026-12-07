@@ -9,7 +9,6 @@
   "aimDir": "/data/aim",
   "recordingsDir": "/recordings",
   "search": {"url": "http://search:8092"},
-  "ask": {"timeZone": "UTC"},
   "notify": {},
   "auth": {"rpId": "localhost", "origins": ["https://localhost"], "trustProxy": "loopback"},
   "cameras": []

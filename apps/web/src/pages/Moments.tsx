@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useAuth } from "../auth";
 import { api, searchMoments, similarMoments, useData, type Moment } from "../api";
 import { Icon } from "../components/Icon";
 import { MomentCard } from "../components/MomentCard";
 import { countOf, duration, groupMoments, isKind, type Kind } from "../format";
 import { useQuery } from "../router";
+import { houseZone } from "../zone";
 import { registerReset } from "../reset";
 import { usePagedMoments } from "../usePagedMoments";
 
@@ -124,6 +125,11 @@ export function MomentsPage() {
   const [deleteNote, setDeleteNote] = useState<string | null>(null);
 
   const shown = picked || who ? moments : moments.filter((m) => isKind(m, filter));
+  // grouped again only when the list, the house zone or the minute changes (Today / Yesterday move at midnight)
+  const minute = Math.floor(Date.now() / 60_000);
+  const zone = houseZone();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const groups = useMemo(() => groupMoments(shown), [moments, filter, picked, who, minute, zone]);
   const listed = search.kind === "done" ? search.moments : shown;
   const unseen = listed.filter((m) => !m.reviewed).map((m) => m.id); // what's on screen: search results while shown (WEB-28)
 
@@ -262,7 +268,7 @@ export function MomentsPage() {
           {!loading && !error && shown.length === 0 && (
             <p className="hint">{who ? `No moments with ${who} yet.` : picked || filter !== "all" ? "None of these lately." : "Nothing has happened yet."}</p>
           )}
-          {groupMoments(shown).map((g) => (
+          {groups.map((g) => (
             <div key={g.label} className="group">
               <h2 className="group-label">{g.label}</h2>
               {g.items.map((m) => (

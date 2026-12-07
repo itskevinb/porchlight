@@ -12,12 +12,17 @@ short and close that a room's echo fills their gaps, so a second, stricter pass 
 third pass segments and pairs exactly as main did before PR 75. Every pass only adds alarms, so nothing main caught is
 ever missed, on any input: a second alarm out of phase, a beep in each pause, a slam's tone before a group (PR 75
 secondary review; eval/smoke_co_replay.py --gate checks every replayed alarm against main's frozen copy).
+CO alarms may slow down: UL 2034 (5.3) lets the 5 s pause become 60 s +-10% after the first 4 minutes, and Kidde and
+First Alert units do (Kidde's battery backup after 5 minutes): one T4 group a minute until CO clears (PY-10; sources in
+deploy/README.md, "CO alarms that slow down"). So the two non-main passes also pair two clean T4 groups a slowed
+cycle apart (SLOW_CYCLE) at one pitch and level with nothing of theirs between, and a slowed alarm holds for SLOW_HOLD.
 Requiring the repeat is what keeps it quiet: on 24 h of the porch microphone (2026-10-18) single three-beep groups showed up twice (a 3.5 kHz bird or appliance), a repeated one never.
 
 Nothing is recorded or sent anywhere by this module: it sees numbers and returns events.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -51,6 +56,30 @@ class Pattern:
 SMOKE = Pattern("smoke_alarm", 3, (0.3, 0.9), (0.7, 1.5), (3.0, 5.5), 0.9, 20.0)
 CO = Pattern("co_alarm", 4, (0.04, 0.3), (0.14, 0.45), (4.5, 8.5), 1.5, 25.0)
 PATTERNS = (SMOKE, CO)
+# A slowed CO alarm (PY-10): group start to group start is the group (~0.7 s) + 60 s +-10% (UL 2034 5.3), so 54.7-66.7 s;
+# a few seconds' margin each side for units that aren't exact. It holds past two slowed cycles, so it never ends between
+# its groups, nor for one group the detector missed (an end and a start would make a new moment and a second push). Only
+# groups at its own pitch and level hold it (Detector._mine): a slowed hold never hides another alarm (PR 86 review).
+SLOW_CYCLE = (50.0, 72.0)
+SLOW_HOLD = 2 * SLOW_CYCLE[1]
+KEEP_S = 2 * SLOW_CYCLE[1] + 30  # beeps and groups kept this long: a slowed pair looks back over its minute, its quiet
+# over one more slowed pause and 30 s (_quiet_before)
+# A burst of five beep slots on its own (nothing of its pitch and level within CO's longest cycle either side) is an
+# end-of-life signal: First Alert's "5 chirps every minute". A slowed pair near one heard in the last FIVE_MEMORY_S is
+# refused, so a chirping alarm has to lose an end chirp every minute for ten minutes running (about 10^-7 a day at 5%
+# chirp loss, 0.01 a day at 20%), not three (0.6 and 12 a day; PR 86 secondary review). A real slowed CO alarm's groups are
+# four slots; its fast phase's groups are 5 s apart, never on their own.
+FIVE_MEMORY_S = 600.0
+# A slowed pair with bursts on its cadence before it (_chirping) is trusted on the share of whole four-beep groups only
+# for a CO alarm at its pitch already confirmed in FIVE_MEMORY_S, or when those bursts are a short chain (at most
+# CHAIN_MAX, with two empty slots the detector heard before it): a real alarm's unpaired groups go back to where it
+# started, a chirper's go back as far as anyone listened (PR 86 round-3 review: one that often loses its fifth chirp
+# reads as whole groups and raised 4.3 CO alarms a day under the share alone).
+CHAIN_MAX = 4
+# An open slowed alarm is held by bursts heard in part (_held_by_bursts) for at most this long after its last whole group:
+# never for good by a low-battery chirp near its pitch (PR 86 round-4 review: no end in 23 minutes)
+PART_HOLD_S = 600.0
+HEARD_EVERY_S = 30.0  # an open alarm's "heard" record at most this often (alarms.ts: "still sounding" needs a newer one)
 
 
 @dataclass
@@ -148,6 +177,9 @@ class Segmenter:
     patterns: tuple
     onset: float = 0.0  # dB; 0 = no onset split
     strict: bool = False  # pairs groups by the CO pass's rules (Settings.co_veto_db)
+    slow: bool = False  # also pairs CO groups a slowed cycle apart (SLOW_CYCLE)
+    pending: list = field(default_factory=list)  # slowed pairs waiting out CO's quiet_before after their second group
+    long: deque = field(default_factory=deque)  # CO-length beeps (start, freq, level) of the last FIVE_MEMORY_S (slow passes)
     loud_lifts: bool = False  # any loud frame lifts the envelope, as main's one pass did (main's way: Detector)
     groups: dict = field(default_factory=dict)  # kind -> (start, end, pitch, level) of its recent groups
     recent: list = field(default_factory=list)  # the last two frames' tone level, dBFS
@@ -194,6 +226,14 @@ class Alarm:
     last: float  # end of the latest matching group
     level: float
     id: str = ""
+    slow: bool = False  # confirmed by a slowed pair: holds SLOW_HOLD, and only by groups at its pitch and level
+    pitch: float = 0.0
+    tone_level: float = 0.0  # level of its latest group
+    others: list = field(default_factory=list)  # (pitch, level) of other slowed alarms it stands for (one track per kind)
+    told: float = 0.0  # `last` as of its latest start or "heard" record
+    known: bool = True  # fast, or slowed from two slots the detector heard empty: its pitch may vouch for later pairs
+    whole: float = 0.0  # end of its latest whole group (_held_by_bursts holds PART_HOLD_S past it at most)
+    beat: float = 0.0  # start of its latest group or holding burst (the next must come a slowed cycle or two after it)
 
 
 @dataclass
@@ -207,6 +247,7 @@ class Detector:
     n: int = 0  # frames seen
     segs: list = field(default_factory=list)  # the Segmenters (passes) over the same frames; any one confirms an alarm
     alarms: dict = field(default_factory=dict)  # kind -> Alarm
+    ended: list = field(default_factory=list)  # (last, pitch) of fast CO alarms ended in the last FIVE_MEMORY_S
     seq: int = 0
     peak_dbfs: float = -120.0  # loudest band tone since last read (metrics)
 
@@ -216,8 +257,9 @@ class Detector:
         # 3. main's way, exactly as before PR 75 (any loud sound lifts the envelope, no bridging, pairs any group at the
         # cycle): the others only add alarms, so nothing main caught is ever missed, on any input (PR 75 secondary
         # review: a slam's tone heard by 1. broke a first group main paired). eval/smoke_co_replay.py --gate checks it.
-        self.segs = [Segmenter(cfg.rel_drop, cfg.max_dropout, True, PATTERNS),
-                     Segmenter(cfg.co_rel_drop, cfg.co_max_dropout, False, (CO,), cfg.co_onset, True),
+        # 1. and 2. also pair slowed CO groups (PY-10); 3. never does, so it stays main's.
+        self.segs = [Segmenter(cfg.rel_drop, cfg.max_dropout, True, PATTERNS, slow=True),
+                     Segmenter(cfg.co_rel_drop, cfg.co_max_dropout, False, (CO,), cfg.co_onset, True, slow=True),
                      Segmenter(cfg.rel_drop, cfg.max_dropout, False, PATTERNS, loud_lifts=True)]
 
     def feed(self, x: np.ndarray, t: float) -> list[dict]:
@@ -236,6 +278,8 @@ class Detector:
                 for r in ended:
                     if self._close_beep(seg, r):
                         out += self._match(seg)
+                if seg.pending:
+                    out += self._confirm_slow(seg, now)
             out += self._expire(now)
         return out
 
@@ -247,8 +291,13 @@ class Detector:
         if length < self.settings.min_beep:
             return False
         seg.beeps.append(Beep(start, length, float(np.median([r[2] for r in run])), max(r[1] for r in run)))
-        cutoff = start - 30
+        cutoff = start - KEEP_S
         seg.beeps = [b for b in seg.beeps if b.start >= cutoff]
+        if seg.slow:
+            if within(length, CO.on):
+                seg.long.append((start, seg.beeps[-1].freq, seg.beeps[-1].level))
+            while seg.long and seg.long[0][0] < start - FIVE_MEMORY_S:
+                seg.long.popleft()
         return True
 
     def _match(self, seg: Segmenter) -> list[dict]:
@@ -277,26 +326,234 @@ class Detector:
             pitch = float(np.median([b.freq for b in g]))
             for b in g:
                 b.grouped = True
-            recent = [r for r in seg.groups.get(p.kind, []) if start - r[0] <= 30]
+            recent = [r for r in seg.groups.get(p.kind, []) if start - r[0] <= KEEP_S]
             # the earlier group at the cycle: any (the main pass, as always), or for the CO pass one at its pitch and
             # level with no stray beep and no twin group between them (Settings.co_pair_*, co_veto_db, co_twin_*)
             prior = [s for s, e, f, lv in recent if within(start - s, p.cycle) and (not seg.strict or (
                 abs(f - pitch) <= self.settings.co_pair_hz and abs(lv - level) <= self.settings.co_pair_db
                 and not self._group_between(same, e, start, level, p)
                 and not self._twin_between(recent, s, start, pitch, level)))]
+            slow = [s for s, e, f, lv in recent if seg.slow and p is CO and self._slow_pair((s, e, f, lv), recent, same, start, pitch, level)]
             seg.groups[p.kind] = recent + [(start, end, pitch, level)]
             a = self.alarms.get(p.kind)
-            if a:
-                a.last, a.level = end, max(a.level, level)
+            if a and self._mine(a, pitch, level) and not (a.slow and prior):
+                out += self._refresh(a, end, pitch, level, beat=start)
             elif prior:
-                first = max(prior)
-                self.seq += 1
-                a = Alarm(p.kind, first, end, level, f"{self.camera}-{p.kind}-{int(first)}-{self.seq}")
-                self.alarms[p.kind] = a
-                out.append({"type": "start", "id": a.id, "camera": self.camera, "label": p.kind, "start": round(a.start, 2),
-                            "score": 1.0, "box": [0, 0, 1, 1], "level": round(level, 1), "freq": round(pitch),
-                            "quiet": round(self._quiet_before(first, same, p), 1)})
+                # main's way: a group at the cycle starts the alarm. An open slowed alarm ends first, at any pitch: a
+                # fast cycle is never a slowed alarm's own (it never speeds up again), so it is a re-alarm or another
+                # unit, and its start (with its quiet) is what main gives it; a slowed hold never hides or delays it
+                out += self._end(a) if a else []
+                out += self._start(p, max(prior), end, pitch, level, same, slow=False)
+            elif slow:
+                # confirmed only once CO's quiet_before has passed after this group with no fifth beep (_confirm_slow)
+                seg.pending.append((max(slow), start, end, pitch, level))
         return out
+
+    def _mine(self, a: Alarm, pitch: float, level: float) -> bool:
+        """Does a group at this pitch and level belong to open alarm `a`? Always for a fast alarm (main's way: any group
+        holds it); for a slowed one only at its pitch and level (co_pair_*), or one of the other slowed alarms it stands
+        for: a once-a-minute beeper elsewhere must never hold it open, nor a real alarm at another pitch go unannounced
+        under it (PR 86 review)."""
+        cfg = self.settings
+        return not a.slow or any(abs(pitch - f) <= cfg.co_pair_hz and abs(level - lv) <= cfg.co_pair_db
+                                 for f, lv in [(a.pitch, a.tone_level), *a.others])
+
+    def _refresh(self, a: Alarm, end: float, pitch: float, level: float, beat: float | None = None,
+                 part: bool = False) -> list[dict]:
+        """A group of open alarm `a` heard (`part`: a burst of it heard in part, _held_by_bursts): it holds on, and every
+        HEARD_EVERY_S a "heard" record says so (the app's "still sounding" push waits for one newer than its first push:
+        a slowed alarm's hold outlives that reminder)."""
+        a.beat = max(a.beat, beat if beat is not None else end - 0.8)
+        if not part:
+            a.whole = max(a.whole, end)
+        if a.slow and not (abs(pitch - a.pitch) <= self.settings.co_pair_hz and abs(level - a.tone_level) <= self.settings.co_pair_db):
+            a.last, a.level = max(a.last, end), max(a.level, level)  # one of its others: its own pitch stays
+        else:
+            a.last, a.level, a.pitch, a.tone_level = max(a.last, end), max(a.level, level), pitch, level
+        if a.last - a.told < HEARD_EVERY_S:
+            return []
+        a.told = a.last
+        return [{"type": "heard", "id": a.id, "camera": self.camera, "label": a.kind, "start": round(a.start, 2),
+                 "heard": round(a.last, 2), "score": 1.0, "box": [0, 0, 1, 1], "level": round(a.level, 1)}]
+
+    def _start(self, p: Pattern, first: float, end: float, pitch: float, level: float, same: list, slow: bool) -> list[dict]:
+        self.seq += 1
+        a = Alarm(p.kind, first, end, level, f"{self.camera}-{p.kind}-{int(first)}-{self.seq}", slow=slow, pitch=pitch,
+                  tone_level=level, told=end, whole=end, beat=end - 0.8)
+        self.alarms[p.kind] = a
+        return [{"type": "start", "id": a.id, "camera": self.camera, "label": p.kind, "start": round(a.start, 2),
+                 "score": 1.0, "box": [0, 0, 1, 1], "level": round(level, 1), "freq": round(pitch), "heard": round(end, 2),
+                 "quiet": round(self._quiet_before(first, same, p, SLOW_CYCLE[1] if slow else 0.0), 1)}]
+
+    def _end(self, a: Alarm) -> list[dict]:
+        del self.alarms[a.kind]
+        if a.kind == CO.kind and not a.slow:
+            self.ended = [e for e in self.ended if e[0] >= a.last - FIVE_MEMORY_S]
+            self.ended += [(a.last, f) for f in [a.pitch, *(f for f, _ in a.others)]]
+        return [{"type": "end", "id": a.id, "camera": self.camera, "label": a.kind, "start": round(a.start, 2),
+                 "end": round(a.last, 2), "heard": round(a.last, 2), "score": 1.0, "box": [0, 0, 1, 1],
+                 "level": round(a.level, 1)}]
+
+    def _confirm_slow(self, seg: Segmenter, now: float) -> list[dict]:
+        """Slowed pairs whose second group has had CO's quiet_before since it ended: a whole group (no fifth beep after
+        it either), and no run of five beeps at their pitch and level in what is kept (an end-of-life alarm's "5 chirps
+        every minute" with one chirp lost made two four-beep groups a minute apart: PR 86 review)."""
+        out, cfg = [], self.settings
+        for item in [q for q in seg.pending if now >= q[2] + CO.quiet_before]:
+            seg.pending.remove(item)
+            first, start, end, pitch, level = item
+            same = [b for b in seg.beeps if abs(b.freq - pitch) <= cfg.pitch_spread]
+            if (any(end + EPS < b.start <= end + CO.quiet_before and within(b.length, CO.on) and b.level >= level - cfg.co_pair_db
+                    for b in same) or self._five_run(same, level) or self._five_heard(start, pitch, level)
+                    or self._chirping(first, start - first, pitch, level)):
+                continue
+            a = self.alarms.get(CO.kind)
+            if a and a.slow and not self._mine(a, pitch, level) and len(a.others) < 4:
+                a.others.append((pitch, level))  # a second slowed alarm (or this one, a door closed): the same track,
+                # held by either, instead of each ending the other every minute (PR 86 secondary review)
+            if a and self._mine(a, pitch, level):
+                out += self._refresh(a, end, pitch, level, beat=start)
+                continue
+            out += self._end(a) if a else []
+            out += self._start(CO, first, end, pitch, level, same, slow=True)
+            # from a detector's start a slowed pair has no past: an alarm, or a chirper heard from its middle
+            self.alarms[CO.kind].known = self.t0 is None or first - 2 * (start - first) - 9.0 >= self.t0
+        return out
+
+    def _five_heard(self, before: float, pitch: float, level: float) -> bool:
+        """A burst of five beep slots on its own at this pitch and level in the last FIVE_MEMORY_S before `before`, as
+        either slowed pass heard it: an end-of-life alarm chirping (FIVE_MEMORY_S). Either: the strict CO pass often
+        loses a fifth chirp to its onset split, so alone it paired a chirper's four-beep bursts (24 h replay stream)."""
+        return any(self._slots(r) >= 5 for seg in self.segs if seg.slow for r in self._lone(seg, before, pitch, level))
+
+    def _chirping(self, first: float, period: float, pitch: float, level: float) -> bool:
+        """Something beeping once a minute here for minutes without being an alarm: bursts on their own at this pitch and
+        level one and two of the pair's periods before its first group (3 s either way), as either slowed pass heard
+        them, and fewer than half of the bursts on that cadence in FIVE_MEMORY_S whole four-beep groups. An end-of-life
+        alarm chirping in a room where the detector itself misses chirps (few whole five-chirp bursts reach
+        FIVE_MEMORY_S) is heard as two or three beeps a minute, now and then four, and made a four-beep pair twice in
+        24 h of out-of-sample replay. A real slowed CO alarm before its first pair has its fast phase (never on its own)
+        or nothing, and its own earlier groups are mostly whole: one half heard, an echo piece on one, or a level step
+        never locks it out (the PR 86 round-2 review: counting any burst refused every later pair of a real alarm once
+        two of its groups went by unpaired). That share is trusted only for an alarm at this pitch that vouches
+        (_alarm_here), or for a short chain of bursts (CHAIN_MAX) with two slots the detector heard empty before it: a
+        chirper that loses its fifth chirp most minutes reads as whole groups too, and its bursts go back as far as the
+        detector listened (the PR 86 round-3 review: 4.3 CO alarms a day at 80% on the share alone). One already open
+        is held by its own groups (_mine) and its bursts (_held_by_bursts), never by this check."""
+        runs = [r for seg in self.segs if seg.slow for r in self._lone(seg, first, pitch, level)]
+        slots, at = [], first  # each slot one period before the burst found in the last (a pair's own period is a few
+        # tenths off a unit's: fixed slots drifted off a chirper's cadence within minutes and cut its chain short)
+        for _ in range(int(FIVE_MEMORY_S // period)):
+            near = [r for r in runs if abs(r[0] - (at - period)) <= 3.0]
+            slots.append(near)
+            at = min((r[0] for r in near), key=lambda t: abs(t - (at - period))) if near else at - period
+        if not (slots[0] and slots[1]):
+            return False
+        whole = lambda near: any(self._slots(r) == 4 and len(self._beeps(r)) == 4 for r in near)
+        if self._alarm_here(first, pitch):
+            seen = [near for near in slots if near]
+            return 2 * sum(map(whole, seen)) < len(seen)
+        # a fresh alarm: the chain of bursts before it must end, two empty slots in a row the detector heard (a gap of
+        # one is a burst lost), and be short; what is kept starts FIVE_MEMORY_S before the latest frame (~ the pair's end)
+        heard_from = max(self.t0 if self.t0 is not None else first, first + period - FIVE_MEMORY_S) + 6.0
+        chain, k = [], 0
+        while True:
+            if k + 1 >= len(slots) or self._slot_time(slots, first, period, k + 2) - 3.0 < heard_from:
+                return True  # it may go back further than the detector can tell
+            if not slots[k] and not slots[k + 1]:
+                break
+            chain += [slots[k]] if slots[k] else []
+            k += 1
+        return len(chain) > CHAIN_MAX or 2 * sum(map(whole, chain)) < len(chain)
+
+    def _spoiled(self, a: Alarm, before: float) -> bool:
+        """A lone burst of five slots at alarm `a`'s pitch heard since it began: an end-of-life chirper (a real alarm's
+        slowed groups are four), so it vouches for nothing (a chirper first heard as an alarm must not re-raise)."""
+        return any(r[0] >= a.start and self._slots(r) >= 5 for seg in self.segs if seg.slow
+                   for r in self._lone(seg, before, a.pitch, a.tone_level))
+
+    @staticmethod
+    def _slot_time(slots: list, first: float, period: float, k: int) -> float:
+        """Where slot k (1 = one period before `first`) sits, following the bursts found in the slots before it."""
+        at = first
+        for near in slots[:k - 1]:
+            at = min((r[0] for r in near), key=lambda t: abs(t - (at - period))) if near else at - period
+        return at - period
+
+    def _alarm_here(self, before: float, pitch: float) -> bool:
+        """A CO alarm at this pitch that vouches for a pair after bursts on its cadence: a fast one open now or ended in the
+        FIVE_MEMORY_S before `before` (a chirp never makes a fast cycle), or a slowed one open now that began from two
+        slots the detector heard empty (`known`) and has heard no lone burst of five since (_spoiled). A slowed one that
+        ended vouches for nothing: a chirper once taken for an alarm would vouch for itself every time it began again."""
+        cfg, a = self.settings, self.alarms.get(CO.kind)
+        near = [a.pitch, *(f for f, _ in a.others)] if a and a.known and not self._spoiled(a, before) else []
+        near += [f for last, f in self.ended if last >= before - FIVE_MEMORY_S]
+        return any(abs(f - pitch) <= cfg.co_pair_hz for f in near)
+
+    def _lone(self, seg: Segmenter, before: float, pitch: float, level: float) -> list[list]:
+        """Runs of CO-length beeps at this pitch and level before `before` (FIVE_MEMORY_S kept), each within CO's
+        quiet_before of the last, with nothing of theirs within CO's longest cycle either side: never a fast CO group."""
+        cfg = self.settings
+        ts = [t for t, f, lv in seg.long if t < before and abs(f - pitch) <= cfg.pitch_spread and lv >= level - cfg.co_pair_db]
+        runs, cur = [], []
+        for t in ts:
+            if cur and t - cur[-1] > CO.quiet_before:
+                runs.append(cur); cur = []
+            cur.append(t)
+        if cur:
+            runs.append(cur)
+        return [r for i, r in enumerate(runs) if (i == 0 or r[0] - runs[i - 1][-1] > CO.cycle[1])
+                and (i == len(runs) - 1 or runs[i + 1][0] - r[-1] > CO.cycle[1])]
+
+    @staticmethod
+    def _beeps(r: list) -> list:
+        """A run's beep starts with pieces closer than any beep step (a split, a noise piece on one beep) as one."""
+        out = []
+        for t in r:
+            if not out or t - out[-1] >= CO.step[0]:
+                out.append(t)
+        return out
+
+    @staticmethod
+    def _slots(r: list) -> int:
+        """Beep slots a run of beep starts covers: heard ones, or a gap of a missing one at the run's own step (its lower
+        median gap, never the smallest, which onset jitter shortens: a T4 group's 0.16 s gap read four beeps as five);
+        pieces closer than any beep step (a split, a noise piece on one beep) count as one."""
+        r2 = Detector._beeps(r)
+        if len(r2) < 2:
+            return len(r2)
+        gaps = sorted(b - a for a, b in zip(r2, r2[1:]))
+        step = max(gaps[(len(gaps) - 1) // 2], CO.step[0])
+        return max(len(r2), round((r2[-1] - r2[0]) / step) + 1)
+
+    def _five_run(self, same: list, level: float) -> bool:
+        """A run of beeps at this level, each within CO's quiet_before of the last, that covers five or more beep slots
+        (_slots): five chirps with one masked still cover five. A T4 alarm's groups are four, with 1.5 s of quiet on each
+        side."""
+        cfg = self.settings
+        beeps = sorted((b.start for b in same if within(b.length, CO.on) and b.level >= level - cfg.co_pair_db))
+        runs, cur = [], []
+        for t in beeps:
+            if cur and t - cur[-1] > CO.quiet_before:
+                runs.append(cur); cur = []
+            cur.append(t)
+        runs.append(cur)
+        return any(self._slots(r) >= 5 for r in runs)
+
+    def _slow_pair(self, g1: tuple, recent: list, same: list, start: float, pitch: float, level: float) -> bool:
+        """g1 and the group at `start` as one slowed CO alarm (PY-10): a slowed cycle apart, at one pitch and level
+        (co_pair_*), g1 a whole group (no beep of its pitch within CO's quiet_before after it: not the first four of an
+        end-of-life alarm's five chirps a minute), and between them no stray CO-length beep of their pitch and level and
+        no other group at their pitch (a timer or alarm clock repeating)."""
+        s, e, f, lv = g1
+        cfg = self.settings
+        if not (within(start - s, SLOW_CYCLE) and abs(f - pitch) <= cfg.co_pair_hz and abs(lv - level) <= cfg.co_pair_db):
+            return False
+        if any(e + EPS < b.start <= e + CO.quiet_before and within(b.length, CO.on) and b.level >= lv - cfg.co_pair_db
+               for b in same):  # a fifth beep, not the group's echo (5-12 dB under it in a room)
+            return False
+        return not (self._group_between(same, e, start, level, CO)
+                    or any(s < s2 < start and abs(f2 - pitch) <= cfg.co_pair_hz for s2, _, f2, _ in recent))
 
     def _twin_between(self, recent: list, after: float, before: float, pitch: float, level: float) -> bool:
         """A recognised group between the two at their pitch and level: one source repeating faster than CO's cycle (a
@@ -311,24 +568,48 @@ class Detector:
         return any(after + ECHO_S < b.start < before - EPS and within(b.length, p.on) and not b.grouped
                    and b.level >= level - self.settings.co_veto_db for b in same)
 
-    def _quiet_before(self, first: float, same: list, p: Pattern) -> float:
+    def _quiet_before(self, first: float, same: list, p: Pattern, pause: float = 0.0) -> float:
         """Seconds of audio before `first` with no beep of this alarm (its pitch and its beep length), at most 30: what
         was really heard. The app pushes "sounding again" for an alarm that rejoins its old moment only after real
         quiet: a re-confirmation while its beeps went on (groups broken by barking: a flap), or right after a decoder
-        restart (a new Detector: t0 is the audio's start), is the same alarm going on."""
+        restart (a new Detector: t0 is the audio's start), is the same alarm going on. A slowed CO alarm (PY-10) pauses a
+        minute between groups by design, so its quiet is what was heard beyond one slowed `pause`: its fast phase ending
+        is not quiet (one slowed group missed never ends it: SLOW_HOLD; a decoder restart still isn't quiet, t0 caps
+        it, though the app makes a new moment of it when the new start is past its moment gap)."""
         heard = [b.start + b.length for b in same if b.start < first - EPS and within(b.length, p.on)]
-        since = max([self.t0 if self.t0 is not None else first, first - 30.0, *heard])
-        return max(0.0, first - since)
+        since = max([self.t0 if self.t0 is not None else first, first - 30.0 - pause, *heard])
+        return min(30.0, max(0.0, first - since - pause)) if pause else max(0.0, first - since)
 
     def _expire(self, now: float) -> list[dict]:
         out = []
         for p in PATTERNS:
             a = self.alarms.get(p.kind)
-            if a and now - a.last > p.hold:
-                del self.alarms[p.kind]
-                out.append({"type": "end", "id": a.id, "camera": self.camera, "label": a.kind, "start": round(a.start, 2),
-                            "end": round(a.last, 2), "score": 1.0, "box": [0, 0, 1, 1], "level": round(a.level, 1)})
+            if a and a.slow and now - a.last > SLOW_HOLD:
+                out += self._held_by_bursts(a)
+            if a and now - a.last > (SLOW_HOLD if a.slow else p.hold):
+                out += self._end(a)
         return out
+
+    def _held_by_bursts(self, a: Alarm) -> list[dict]:
+        """A slowed alarm's groups heard only in part (two or three beeps: barking, a door, the room) still hold it, on
+        its own cadence, pitch and level, never a burst of five (a chirper): a real alarm damaged mid-way stays one alarm
+        with no second push, and a chirper once taken for one stays that one alarm instead of starting again (PR 86
+        round-3 review). Bounded (PR 86 round-4 review: a low-battery chirp near its pitch held a stopped alarm open for
+        good): each burst two to four beeps at CO's step, a slowed cycle or two after the alarm's last group or holding
+        burst (3 s either way), and none past PART_HOLD_S after its last whole group."""
+        runs = sorted({tuple(r) for seg in self.segs if seg.slow for r in self._lone(seg, float("inf"), a.pitch, a.tone_level)
+                       if r[0] > a.last and self._part(r)})
+        out, lo, hi = [], SLOW_CYCLE[0] - 3.0, SLOW_CYCLE[1] + 3.0
+        for r in runs:
+            gap = r[0] - a.beat
+            if r[0] <= a.whole + PART_HOLD_S and (lo <= gap <= hi or 2 * lo <= gap <= 2 * hi):
+                out += self._refresh(a, r[-1] + CO.on[0], a.pitch, a.tone_level, beat=r[0], part=True)
+        return out
+
+    def _part(self, r: list) -> bool:
+        """A burst of two to four beeps at CO's step: a T4 group heard in part, never a chirp alone or a chirper's five."""
+        b = self._beeps(r)
+        return 2 <= len(b) <= 4 and self._slots(r) <= 4 and all(within(y - x, CO.step) for x, y in zip(b, b[1:]))
 
     def close(self) -> list[dict]:
         """End open alarms (stream lost or shutting down) so no moment stays 'happening now'."""

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { api, useCameras, useData, type Camera, type Moment } from "../api";
-import { badgeFor, chipHref, clock, countOf, duration } from "../format";
+import { badgeFor, chipHref, clock, countOf, DAYS, duration } from "../format";
+import { partsAt } from "../zone";
 import { Icon } from "../components/Icon";
 import { LiveVideo } from "../components/LiveVideo";
 import { SnapshotTile } from "../components/SnapshotTile";
@@ -43,7 +44,6 @@ function useClock() {
   return now;
 }
 
-const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 export function NowPage() {
   const now = useClock();
@@ -85,7 +85,7 @@ export function NowPage() {
           </div>
           <span className="now-header-right">
             <span className="mono muted small">
-              {DAYS[now.getDay()]} {clock(now.getTime() / 1000)}
+              {DAYS[partsAt(now.getTime() / 1000).weekday]} {clock(now.getTime() / 1000)}
             </span>
             <Link href="/settings" className="icon-button" aria-label="Settings">
               <Icon name="settings" size={22} color="var(--muted)" />

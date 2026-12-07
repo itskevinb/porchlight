@@ -6,6 +6,7 @@ import { Group, Row } from "../components/SettingsUi";
 import { http } from "../http";
 import { goBack } from "../router";
 import { describe, houseTime, KIND_FILTERS, type AuditEvent } from "../audit";
+import { houseZone } from "../zone";
 
 // Audit log (admins; apps/server/src/audit.ts): who signed in, watched which camera or clip, changed settings or
 // zones, and made or stopped share links. Newest first, filtered by person and kind, in the house's time zone.
@@ -15,7 +16,7 @@ export function AuditPage() {
   const me = auth.kind === "in" ? auth.me : null;
   const cameras = useCameras();
   const [list, setList] = useState<Person[]>([]);
-  const [tz, setTz] = useState<string | undefined>(undefined);
+  const tz = houseZone();
   const [who, setWho] = useState("");
   const [kind, setKind] = useState("all");
   const [events, setEvents] = useState<AuditEvent[] | null>(null);
@@ -26,7 +27,6 @@ export function AuditPage() {
   useEffect(() => {
     document.title = "Audit log · Settings";
     people.list().then(setList, () => setList([]));
-    http<{ timeZone: string }>("/api/setup/site").then((s) => setTz(s.timeZone), () => setTz(undefined));
   }, []);
 
   async function load(before: number | null) {

@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { AGAIN_QUIET, createAlarmAlerts } from "../src/alarms.js";
 import type { CameraConfig, Config } from "../src/config.js";
+import { EventLog, utcDay } from "../src/eventlog.js";
 import { MAX_OPEN_SECONDS, type Track } from "../src/grouping.js";
 import type { NotifyPayload } from "../src/notifier.js";
 import { ReviewedStore } from "../src/reviewed.js";
@@ -95,9 +96,10 @@ describe("alarm alerts", () => {
   describe("never loses an alarm", () => {
     const porch = { ...cameras[0], alerts: { labels: ["person"] }, onlyInZones: [] } as unknown as CameraConfig;
     const config = { momentGapSeconds: 30, detectDir: "/nonexistent", cameras: [porch] } as unknown as Config;
-    const alarm = (id: string, start: number, end: number | null, quiet?: number): Track => ({
+    const alarm = (id: string, start: number, end: number | null, quiet?: number, heard?: number): Track => ({
       id, camera: "front_porch", label: "smoke_alarm", start, end, score: 1, box: [0, 0, 1, 1], zones: [], kind: "sound",
       ...(quiet !== undefined ? { quiet } : {}),
+      ...(heard !== undefined ? { heard } : {}),
     });
     function real(tracks: () => Track[], fail: (p: NotifyPayload) => boolean = () => false, o: { file?: string; t?: number } = {}) {
       let t = o.t ?? NOW;
@@ -182,6 +184,42 @@ describe("alarm alerts", () => {
       tracks = [...tracks.slice(0, 1), alarm("s2", NOW + 45, NOW + 140, 1.5), alarm("s3", NOW + 150, null, 3)];
       s.at(NOW + 160);
       expect(await s.a.tick()).toBe(0);
+    });
+
+    // PR 86 secondary review: a slowed CO alarm's track stays open 144 s after its last group (SLOW_HOLD), past REMIND,
+    // so one that stopped right after its first push said "still sounding" two minutes after its last beep.
+    it("says 'still sounding' only once a group newer than its push was heard", async () => {
+      let tracks = [alarm("c1", NOW - 62, null, undefined, NOW - 1.5)];
+      const s = real(() => tracks);
+      expect(await s.a.tick()).toBe(1);
+      s.at(NOW + 125); // still open (held), nothing heard since the push
+      expect(await s.a.tick()).toBe(0);
+      tracks = [alarm("c1", NOW - 62, NOW - 1.5, undefined, NOW - 1.5)];
+      s.at(NOW + 145);
+      expect(await s.a.tick()).toBe(0);
+      expect(s.sent.map((p) => p.title)).toEqual(["Smoke alarm sounding"]);
+
+      let more = [alarm("c2", NOW - 62, null, undefined, NOW - 1.5)];
+      const r = real(() => more);
+      await r.a.tick();
+      more = [alarm("c2", NOW - 62, null, undefined, NOW + 59)]; // its next group, a minute later
+      r.at(NOW + 121);
+      expect(await r.a.tick()).toBe(1);
+      expect(r.sent.map((p) => p.title)).toEqual(["Smoke alarm sounding", "Smoke alarm still sounding"]);
+    });
+
+    it("reads the sound service's heard records into its track, and no unknown record makes a track", () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "heard-"));
+      mkdirSync(path.join(dir, "events"));
+      const base = { id: "c1", camera: "front_porch", label: "co_alarm", start: NOW, score: 1, box: [0, 0, 1, 1], kind: "sound" };
+      writeFileSync(path.join(dir, "events", `${utcDay(NOW)}.jsonl`), [
+        { ...base, type: "start", heard: NOW + 0.7, quiet: 30 },
+        { ...base, type: "heard", heard: NOW + 61.4 },
+        { ...base, type: "heard", heard: NOW + 30 }, // never goes back
+        { ...base, id: "x1", type: "later-kind" },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+      const tracks = new EventLog(dir).tracks(NOW - 1, NOW + 1);
+      expect(tracks.map((t) => [t.id, t.end, t.heard, t.quiet])).toEqual([["c1", null, NOW + 61.4, 30]]);
     });
 
     it("pushes 'again' after real quiet, or when the sound service doesn't say", async () => {

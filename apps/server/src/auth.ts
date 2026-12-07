@@ -455,6 +455,10 @@ export interface AuthOptions {
   peers?: Peer[];
   /** Sign-ins, failed sign-ins and sign-outs (audit.ts). Never a password, code or token. */
   audit?: AuditFn;
+  /** The house's time zone (`ask.timeZone`, Settings → This install; `appTimeZone`: none while it is only UTC), given
+   *  to anyone signed in so the apps show times in house time (WEB-19). Never on the open `/site`: it says roughly
+   *  where the house is. */
+  timeZone?: string;
 }
 
 /** The origins other than our own that may use our passkeys: the body of /.well-known/webauthn. */
@@ -571,6 +575,7 @@ export function authRoutes(o: AuthOptions) {
     cameras: [...camerasFor(u, o.cameras)],
     clock: u.clock ?? "24",
     tiles: u.tiles ?? [],
+    timeZone: o.timeZone ?? null,
   });
 
   function requireUser(req: Authed, res: Response): User | null {

@@ -6,12 +6,13 @@ import { CheckRow, Group, Row, Switch } from "../components/SettingsUi";
 import { lastUsed } from "../format";
 import { goBack } from "../router";
 import { useAction } from "../useAction";
+import { inHouse } from "../zone";
 
 // Settings → API and Home Assistant (admins): the Home Assistant link's state and its entities, and the API keys for
 // /api/v1 (docs/api-design.md). Make a key (name, scopes, cameras, from outside the house or not, expiry), see it once,
 // revoke.
 
-const when = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+const when = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric", ...inHouse() });
 
 export function ApiAccessPage() {
   const s = useData("api-keys", apiKeys.get, 15_000);

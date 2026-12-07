@@ -115,6 +115,11 @@ export class PackageTracker {
     return [...this.build().byLeft.values()].filter((p) => p.camera === camera && p.until === undefined && t - p.since <= OPEN_HOURS * 3600);
   }
 
+  /** Every package left on `camera` since `t`, open or not, oldest first (the stay frames in deliveries.ts). */
+  leftSince(camera: string, t: number): Package[] {
+    return [...this.build().byLeft.values()].filter((p) => p.camera === camera && p.since >= t).sort((a, b) => a.since - b.since);
+  }
+
   /** Every package left on `camera` on house day `day`, oldest first, whatever became of it. */
   leftOn(camera: string, day: string, timeZone: string): Package[] {
     return [...this.build().byLeft.values()].filter((p) => p.camera === camera && dayAt(p.since, timeZone) === day).sort((a, b) => a.since - b.since);

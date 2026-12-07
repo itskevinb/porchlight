@@ -48,6 +48,9 @@ export const metrics = {
   asks: fam("porchlight_ask_total", "counter", "Ask questions by result (answered, failed, limited)"),
   searches: fam("porchlight_search_requests_total", "counter", "Visual searches by result (answered, failed)"),
   deliveries: fam("porchlight_delivery_checks_total", "counter", "Delivery checks by result (left, taken, nothing, failed; evening package checks: reminder_there, reminder_gone)"),
+  packageFrames: fam("porchlight_package_frames_total", "counter", "Package pictures kept for a package detector later, by result (saved, no_recording, failed, low_disk)", [
+    "saved",
+  ]),
   offsiteUploads: fam("porchlight_offsite_uploads_total", "counter", "Off-site clip parts by result (uploaded, failed, no_recording, cut_retry, cut_failed, hidden after keepDays, hide_failed)", [
     "uploaded", "failed",
   ]), // PorchlightOffsiteFailing

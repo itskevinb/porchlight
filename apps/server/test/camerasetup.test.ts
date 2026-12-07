@@ -39,6 +39,12 @@ const load = (f: string) => {
 };
 let realConfig = load(FIXTURE); // set per config by the suites below
 const rawCam = (id: string) => structuredClone(realConfig.cameras.find((c: { id: string }) => c.id === id));
+// The camera without glass / bark settings, for tests about everything else (the private config listens on the porch).
+const unheard = (id: string) => {
+  const { sounds: _s, ...cam } = rawCam(id);
+  const labels = (cam.notify?.labels ?? []).filter((l: string) => l !== "glass_break" && l !== "dog_bark");
+  return labels.length ? { ...cam, notify: { ...cam.notify, labels } } : (({ notify: _n, ...rest }) => rest)(cam);
+};
 const camOf = (raw: unknown) => parseConfig({ ...realConfig, cameras: [raw] }).cameras[0];
 
 const garage = (over: Partial<Added> = {}): Added =>
@@ -553,19 +559,28 @@ describe.each(CONFIG_FILES)("config-file cameras edited in the app (%s)", (_name
   });
 
   it("changes only what the page shows and keeps the rest (thresholds, zones rule, streams, package alerts)", () => {
-    const raw = rawCam("front_porch");
+    const raw = unheard("front_porch");
     const e = { ...editOf(camOf(raw)), updated: 1 };
     const out = camOf(applyEdit(raw, { ...e, name: "Porch", record: { mode: "continuous", days: 14 }, notify: ["person"] }));
-    const was = camOf(rawCam("front_porch")); // the streams stay the file's own (names are the house's, not repeated here)
+    const was = camOf(unheard("front_porch")); // the streams stay the file's own (names are the house's, not repeated here)
     expect(out).toMatchObject({ name: "Porch", live: was.live, onlyInZones: ["car"], record: { stream: was.record!.stream, days: 14 } });
     expect(out.detect?.thresholds).toEqual({ person: 0.65 });
     expect(out.notify?.labels).toEqual(["person", "package"]); // package alerts follow the package check, not the page
     // package check off: no package alerts
-    expect(camOf(applyEdit(rawCam("front_porch"), { ...e, deliveries: false })).notify?.labels).toEqual(["person", "car"]);
+    expect(camOf(applyEdit(unheard("front_porch"), { ...e, deliveries: false })).notify?.labels).toEqual(["person", "car"]);
+  });
+
+  it("keeps package pictures (packageFrames) while the package check is on, drops them with it", () => {
+    const raw = { ...rawCam("front_porch"), packageFrames: { everyMinutes: 30, hours: 24, until: "2027-03-07" } };
+    const e = { ...editOf(camOf(raw)), updated: 1 };
+    expect(camOf(applyEdit(structuredClone(raw), e)).packageFrames).toEqual(raw.packageFrames);
+    const off = applyEdit(structuredClone(raw), { ...e, deliveries: false });
+    expect(off.packageFrames).toBeUndefined();
+    expect(() => camOf(off)).not.toThrow(); // still a valid camera
   });
 
   it("glass and barks: the page turns them on and off, the file's thresholds stay", () => {
-    const raw = { ...rawCam("front_porch"), sounds: { labels: ["dog_bark"], thresholds: { dog_bark: 0.8 } } };
+    const raw = { ...unheard("front_porch"), sounds: { labels: ["dog_bark"], thresholds: { dog_bark: 0.8 } } };
     const e = { ...editOf(camOf(raw)), updated: 1 };
     expect(e.sounds).toEqual(["dog_bark"]);
     expect(camOf(applyEdit(structuredClone(raw), e))).toEqual(camOf(raw)); // an unchanged save changes nothing
@@ -588,7 +603,7 @@ describe.each(CONFIG_FILES)("config-file cameras edited in the app (%s)", (_name
     expect(noRecord.record).toBeUndefined();
     expect(noRecord.faces).toBe(false); // faces come from the recording
     expect(noRecord.deliveries).toBe(false);
-    const noDetect = camOf(applyEdit(rawCam("front_porch"), { ...editOf(camOf(rawCam("front_porch"))), detect: { on: false, labels: [] }, updated: 1 }));
+    const noDetect = camOf(applyEdit(unheard("front_porch"), { ...editOf(camOf(unheard("front_porch"))), detect: { on: false, labels: [] }, updated: 1 }));
     expect(noDetect.detect).toBeUndefined();
     expect(noDetect.notify).toBeUndefined();
     const events = camOf(applyEdit(rawCam("back_yard"), { ...e, record: { mode: "events", days: 3 } }));

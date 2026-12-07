@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { http } from "./http";
-import { clock } from "./format";
+import { clock, dateLabel } from "./format";
+import { startOfDay } from "./zone";
 import { registerReset } from "./reset";
 
 // Shared links (apps/server/src/shares.ts, admins): a link to one moment's clip or snapshot that works without an
@@ -37,14 +38,10 @@ export function shareState(s: Pick<Share, "revoked" | "expires">, now = Date.now
   return s.expires > now ? "active" : "expired";
 }
 
-const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-/** "today 14:30", "tomorrow 09:00", "yesterday 18:00", "Fri 4 Dec 10:15": expiry is mostly in the future. */
+/** "today 14:30", "tomorrow 09:00", "yesterday 18:00", "Fri 4 Dec 10:15" (house time): expiry is mostly in the future. */
 export function when(t: number, now = new Date()): string {
-  const d = new Date(t * 1000);
-  const days = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() - new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()) / 86_400_000);
-  const day = days === 0 ? "today" : days === 1 ? "tomorrow" : days === -1 ? "yesterday" : `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  const days = Math.round((startOfDay(t) - startOfDay(now.getTime() / 1000)) / 86_400);
+  const day = days === 0 ? "today" : days === 1 ? "tomorrow" : days === -1 ? "yesterday" : dateLabel(t);
   return `${day} ${clock(t)}`;
 }
 

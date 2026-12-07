@@ -6,8 +6,11 @@ import { maskKey, maskPam, type Polygon } from "./privacy.js";
 import { listSegments } from "./recordings.js";
 
 // A moment's clip as an MP4 cut from Porchlight's own 10 s recording segments (copy, no re-encode). Built into a
-// temp file so it can be served with byte ranges (iOS Safari won't play an MP4 without them). One ffmpeg at a
-// time, killed after 60 s; files are reused for 10 minutes.
+// temp file so it can be served with byte ranges (iOS Safari won't play an MP4 without them). Clip cuts and frames
+// go through one queue, one ffmpeg at a time, killed after 60 s (frames 20 s); files are reused for 10 minutes. Package
+// pictures (frameWhenIdle) may run one more frame beside that queue, so at most two ffmpegs at once. Frames are cut
+// with 2 decoder threads and 1 filter / encoder thread: left to itself ffmpeg sizes its pools from the CPU count
+// (~23-31 threads on the reference install) against the unit's TasksMax=64.
 //
 // Privacy masks (privacy.ts): a camera with privacy zones gets its clips and frames with those areas burnt in black.
 // That needs a re-encode (libx264 veryfast, 2 threads; measured on the reference install 2026-11-27: 1080p porch 0.23 CPU-s and 0.11 s
@@ -86,10 +89,36 @@ export function clipPath(recDir: string, camera: string, start: number, end: num
 }
 
 /** Runs ffmpeg jobs one at a time (clips and frame grabs share it). */
+/** Jobs queued or running on the serial chain (clip cuts, frames): a low-priority frame waits until it is 0. */
+let pending = 0;
+
 function serial<T>(fn: () => Promise<T>): Promise<T> {
+  pending++;
   const job = chain.then(fn);
   chain = job.catch(() => undefined);
+  void chain.then(() => pending--);
   return job;
+}
+
+/** A low-priority frame (package pictures) is running: at most one at a time. */
+let idleRunning = false;
+
+/**
+ * frameAt for work that must never delay anything else (package pictures, deliveries.ts): "busy" while any clip cut
+ * or frame is queued or running, or another of these runs. It runs beside the queue, not in it, with a shorter
+ * timeout (8 s), so a clip or a delivery check that comes in meanwhile starts at once (two ffmpegs for a moment)
+ * rather than waiting behind it.
+ */
+export async function frameWhenIdle(recDir: string, t: number, camera = path.basename(recDir)): Promise<Buffer | null | "busy"> {
+  if (pending > 0 || idleRunning) return "busy";
+  const seg = listSegments(recDir, t - 15, t + 1).find((s) => s.start <= t && t < s.start + s.duration);
+  if (!seg) return null;
+  idleRunning = true;
+  try {
+    return await cutFrame(path.join(recDir, seg.rel), t - seg.start, masksOf(camera), 8_000);
+  } finally {
+    idleRunning = false;
+  }
 }
 
 /** One JPEG from the recording at wall-clock time t (the segment holding it, seeked inside), the camera's privacy
@@ -99,20 +128,23 @@ export function frameAt(recDir: string, t: number, camera = path.basename(recDir
   if (!seg) return Promise.resolve(null);
   const polys = masksOf(camera);
   const file = path.join(recDir, seg.rel);
-  return serial(async () => {
-    let mask: string[] = [];
-    if (polys.length) {
-      const pam = await maskFile(file, polys).catch(() => null);
-      if (!pam) return null; // no picture rather than an unmasked one
-      // full-range out: the JPEG encoder refuses the limited-range picture the overlay gives on some cameras (porch)
-      mask = ["-i", pam.file, "-filter_complex", `[0:v]scale=${pam.w}:${pam.h}[s];[s][1:v]overlay=eof_action=repeat,format=yuvj420p[v]`, "-map", "[v]"];
-    }
-    const args = ["-v", "error", "-ss", String(Math.max(0, t - seg.start)), "-i", file, ...mask, "-frames:v", "1", "-q:v", "3",
-      "-f", "image2pipe", "-vcodec", "mjpeg", "-"];
-    return new Promise<Buffer | null>((resolve) => {
-      execFile("ffmpeg", args, { timeout: 20_000, encoding: "buffer", maxBuffer: 8 << 20 }, (err, stdout) => {
-        resolve(err || !stdout.length ? null : stdout);
-      });
+  return serial(() => cutFrame(file, t - seg.start, polys, 20_000));
+}
+
+/** One JPEG `at` seconds into a segment, privacy areas black; null when it can't be cut. */
+async function cutFrame(file: string, at: number, polys: ReturnType<typeof masksOf>, timeout: number): Promise<Buffer | null> {
+  let mask: string[] = [];
+  if (polys.length) {
+    const pam = await maskFile(file, polys).catch(() => null);
+    if (!pam) return null; // no picture rather than an unmasked one
+    // full-range out: the JPEG encoder refuses the limited-range picture the overlay gives on some cameras (porch)
+    mask = ["-i", pam.file, "-filter_complex", `[0:v]scale=${pam.w}:${pam.h}[s];[s][1:v]overlay=eof_action=repeat,format=yuvj420p[v]`, "-map", "[v]"];
+  }
+  const args = ["-v", "error", "-threads", "2", "-filter_threads", "1", "-ss", String(Math.max(0, at)), "-i", file, ...mask,
+    "-threads", "1", "-frames:v", "1", "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "-"];
+  return new Promise<Buffer | null>((resolve) => {
+    execFile("ffmpeg", args, { timeout, encoding: "buffer", maxBuffer: 8 << 20 }, (err, stdout) => {
+      resolve(err || !stdout.length ? null : stdout);
     });
   });
 }

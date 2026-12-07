@@ -1,6 +1,8 @@
 import type { Moment } from "./api";
+import { houseZone, inHouse, partsAt, startOfDay } from "./zone";
 
-// Pure display helpers. Times are epoch seconds (as the server sends them) and shown in the browser's local time.
+// Pure display helpers. Times are epoch seconds (as the server sends them) and shown in the house's time zone
+// (zone.ts, WEB-19): the browser's only until the house zone is known.
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
@@ -16,22 +18,22 @@ const ampm = (h: number) => (h < 12 ? "AM" : "PM");
 
 /** "14:05" or "2:05 PM" */
 export function clock(t: number, is12 = twelve): string {
-  const d = new Date(t * 1000);
-  return is12 ? `${h12(d.getHours())}:${pad(d.getMinutes())} ${ampm(d.getHours())}` : `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const d = partsAt(t);
+  return is12 ? `${h12(d.hour)}:${pad(d.minute)} ${ampm(d.hour)}` : `${pad(d.hour)}:${pad(d.minute)}`;
 }
 
 /** "14:05:09" or "2:05:09 PM" */
 export function clockSec(t: number, is12 = twelve): string {
-  const d = new Date(t * 1000);
-  const hms = `${is12 ? h12(d.getHours()) : pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  return is12 ? `${hms} ${ampm(d.getHours())}` : hms;
+  const d = partsAt(t);
+  const hms = `${is12 ? h12(d.hour) : pad(d.hour)}:${pad(d.minute)}:${pad(d.second)}`;
+  return is12 ? `${hms} ${ampm(d.hour)}` : hms;
 }
 
 /** Scrub-strip ticks, kept short: "14:00", or "2 PM" on the hour and "2:30" between. */
 export function clockTick(t: number, is12 = twelve): string {
   if (!is12) return clock(t, false);
-  const d = new Date(t * 1000);
-  return d.getMinutes() === 0 ? `${h12(d.getHours())} ${ampm(d.getHours())}` : `${h12(d.getHours())}:${pad(d.getMinutes())}`;
+  const d = partsAt(t);
+  return d.minute === 0 ? `${h12(d.hour)} ${ampm(d.hour)}` : `${h12(d.hour)}:${pad(d.minute)}`;
 }
 
 /** "38 s", "3 min", "1 h 12 min", "2 h", "3 d" */
@@ -51,27 +53,38 @@ export function lastUsed(t: number, now = Date.now() / 1000): string {
   return now - t < 3600 ? "within the hour" : `${duration(now - t)} ago`;
 }
 
-function startOfDay(d: Date): number {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000;
+export const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+export const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** "Mon 12 Oct" (house time). */
+export function dateLabel(t: number): string {
+  const d = partsAt(t);
+  return `${DAYS[d.weekday]} ${d.day} ${MONTHS[d.month - 1]}`;
 }
 
-const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+// Today's bounds, kept while `now` stays inside them: working them out costs several Intl calls, and a list of 2000
+// moments asks for them once per moment (PR 85 secondary review: 39 ms per 1000 moments without this).
+let days: { zone: string | undefined; yesterday: number; today: number; tomorrow: number } | null = null;
+function daysAround(n: number) {
+  const zone = houseZone();
+  if (!days || days.zone !== zone || n < days.today || n >= days.tomorrow)
+    days = { zone, yesterday: startOfDay(n, -1), today: startOfDay(n), tomorrow: startOfDay(n, 1) };
+  return days;
+}
 
-/** "Today", "Yesterday", "Mon 12 Oct" */
+/** "Today", "Yesterday", "Mon 12 Oct" (house days) */
 export function dayLabel(t: number, now = new Date()): string {
-  const today = startOfDay(now);
-  if (t >= today) return "Today";
-  if (t >= startOfDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))) return "Yesterday";
-  const d = new Date(t * 1000);
-  return `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  const d = daysAround(now.getTime() / 1000);
+  if (t >= d.today) return "Today";
+  if (t >= d.yesterday) return "Yesterday";
+  return dateLabel(t);
 }
 
 /** Moments list headings: parts of today, then whole days. */
 export function groupLabel(t: number, now = new Date()): string {
   const day = dayLabel(t, now);
   if (day !== "Today") return day;
-  const h = new Date(t * 1000).getHours();
+  const h = partsAt(t).hour;
   return h >= 18 ? "Tonight" : h >= 12 ? "This afternoon" : h >= 5 ? "This morning" : "Overnight";
 }
 
@@ -138,7 +151,7 @@ export function packageNote(m: Moment, is12 = twelve): string | null {
 export function offsiteNote(m: Moment): string | null {
   const o = m.offsite;
   if (!o) return null;
-  const until = new Date(o.until * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const until = new Date(o.until * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", ...inHouse() });
   if (o.failing && !o.parts) return "Off-site copy: not sent yet, trying again";
   if (o.failing) return `Off-site copy: ${o.parts} ${o.parts === 1 ? "part" : "parts"} sent, the rest trying again`;
   if (!o.done) return `Copying off-site as it happens (${o.parts} ${o.parts === 1 ? "part" : "parts"} so far)`;

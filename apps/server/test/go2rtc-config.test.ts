@@ -39,6 +39,19 @@ describe("go2rtc in the public tree", () => {
     expect(read("docker/go2rtc/patches/0002-lan-guard.patch")).toContain("+porchlight.2");
     expect(read("docker/go2rtc.Dockerfile")).toContain("go test ./internal/api/");
   });
+
+  it("the image retries a failed preload (patch 0004) and runs its tests", () => {
+    const patch = read("docker/go2rtc/patches/0004-retry-failed-preloads.patch");
+    expect(patch).toContain("+porchlight.3");
+    expect(patch).toContain("preload_retry_test.go");
+    // a retry never writes a config file (the first is HomeKit's state): no added non-test line calls one (context may)
+    const added = patch.split(/^diff --git /m).filter((f) => !f.split("\n")[0].includes("_test.go"))
+      .flatMap((f) => f.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++"))).join("\n");
+    expect(added).not.toMatch(/PatchConfig|SaveConfig|WriteFile/);
+    expect(added).toContain("cancelPreloadRetry(src)");
+    expect(read("docker/go2rtc.Dockerfile")).toContain("go test -run Preload ./internal/streams/");
+    expect(read("docker/go2rtc.Dockerfile")).toContain('grep -q "+porchlight.3"');
+  });
 });
 
 describe.skipIf(!PRIVATE)("go2rtc's API is closed to the LAN except what the LAN needs (SEC-1)", () => {

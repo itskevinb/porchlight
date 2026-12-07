@@ -6,6 +6,7 @@ import numpy as np
 import sound_core as sc
 
 T = 1792090000.0
+SLOW_LEAD = 140.0  # quiet before a slowed-only alarm: two slowed slots the detector heard empty (long_slowed)
 rng = np.random.default_rng(7)
 
 
@@ -48,14 +49,15 @@ def noisy(x, level=0.01):
     return (x + rng.normal(0, level, len(x))).astype(np.float32)
 
 
-def run(x, chunk=8000, co_pass_only=False):
+def run(x, chunk=8000, co_pass_only=False, heard=False):
+    """(detector, its events); "heard" records (an open alarm still heard, for the app's reminder) only with `heard`."""
     d = sc.Detector("front_porch")
     if co_pass_only:  # the stricter CO pass alone: what it adds on top of the main pass
         d.segs = [s for s in d.segs if s.strict]
     events = []
     for i in range(0, len(x), chunk):
         events += d.feed(x[i:i + chunk], T + i / sc.SR)
-    return d, events
+    return d, [e for e in events if heard or e["type"] != "heard"]
 
 
 class DetectorTest(unittest.TestCase):
@@ -270,6 +272,253 @@ class DetectorTest(unittest.TestCase):
             x[s:s + n] += own.normal(0, 0.5, n).astype(np.float32)
             t += own.uniform(0.5, 1.5)
         self.assertEqual(run(x)[1], [])
+
+    # PY-10: after 4 minutes a CO alarm may sound its T4 group once a minute (UL 2034 5.3; Kidde, First Alert)
+    def slowed(self, fast, slow, seed, gap=60.0, f=3300):
+        own = np.random.default_rng(seed)
+        group = pattern(0.1, 0.1, 4, 0.0, 1, freq=f)[: int(0.7 * sc.SR)]
+        parts = [quiet(1)] + ([pattern(0.1, 0.1, 4, 5.0, fast, freq=f)] if fast else [])
+        for _ in range(slow):
+            parts += [group, quiet(gap)]
+        x = np.concatenate(parts + [quiet(90)])
+        return run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1]
+
+    def test_a_co_alarm_heard_only_once_slowed_is_confirmed_at_its_second_group(self):
+        ev = self.slowed(0, 3, 30)
+        self.assertEqual([(e["type"], e["label"]) for e in ev], [("start", "co_alarm"), ("end", "co_alarm")])
+        self.assertAlmostEqual(ev[0]["start"], T + 1, delta=0.1)
+        self.assertAlmostEqual(ev[1]["end"], T + 1 + 2 * 60.7 + 0.7, delta=0.3)  # held through each minute, to its last group
+
+    def test_a_co_alarm_that_slows_down_stays_one_alarm_without_a_sounding_again(self):
+        ev = self.slowed(4, 4, 31)
+        starts = [e for e in ev if e["type"] == "start"]
+        self.assertTrue(all(e["label"] == "co_alarm" for e in ev))
+        # the fast alarm holds 25 s, so it ends once before the first slowed group; that group rejoins it (it starts
+        # at the last fast group) with only the 5 s pause before it as quiet: the app joins the moment and pushes nothing
+        self.assertEqual([e["type"] for e in ev], ["start", "end", "start", "end"])
+        self.assertLess(starts[1]["quiet"], 10)  # alarms.ts AGAIN_QUIET
+        self.assertLessEqual(starts[1]["start"], ev[1]["end"])
+        self.assertAlmostEqual(ev[3]["end"], T + 1 + 4 * 5.7 + 3 * 60.7 + 0.7, delta=0.3)
+
+    def test_a_slowed_group_the_detector_missed_is_not_quiet(self):
+        # the first slowed group has a beep lost (not a group): the fast alarm ends, the next two slowed groups confirm
+        # it again, and the minute before them is the alarm's own slowed pause, not quiet ("sounding again" every time)
+        own = np.random.default_rng(35)
+        group = pattern(0.1, 0.1, 4, 0.0, 1, freq=3300)[: int(0.7 * sc.SR)]
+        three = pattern(0.1, 0.1, 3, 0.0, 1, freq=3300)[: int(0.5 * sc.SR)]
+        x = np.concatenate([quiet(1), pattern(0.1, 0.1, 4, 5.0, 3, freq=3300), three, quiet(60.2), group, quiet(60), group, quiet(150)])
+        ev = run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1]
+        self.assertEqual([e["type"] for e in ev], ["start", "end", "start", "end"])
+        self.assertLess(ev[2]["quiet"], 10)
+
+    def test_slowed_groups_minutes_apart_at_two_pitches_or_levels_are_not_an_alarm(self):
+        own = np.random.default_rng(32)
+        group = lambda f, a: pattern(0.1, 0.1, 4, 0.0, 1, freq=f, amp=a)[: int(0.7 * sc.SR)]
+        for a, b in (((3300, 0.2), (3500, 0.2)), ((3300, 0.2), (3300, 0.05))):
+            x = np.concatenate([quiet(1), group(*a), quiet(60), group(*b), quiet(60), group(*a), quiet(80)])
+            self.assertEqual(run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1], [])
+
+    def test_five_end_of_life_chirps_a_minute_are_not_a_slowed_alarm(self):
+        # First Alert: "5 chirps every minute" at end of life; the first four look like a T4 group
+        ev = self.slowed(0, 0, 33)
+        self.assertEqual(ev, [])
+        own = np.random.default_rng(33)
+        five = pattern(0.1, 0.1, 5, 0.0, 1, freq=3300)[: int(0.9 * sc.SR)]
+        x = np.concatenate([quiet(1)] + [np.concatenate([five, quiet(59)]) for _ in range(4)] + [quiet(10)])
+        self.assertEqual(run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1], [])
+
+    # PR 86 review: end-of-life chirps ("5 chirps every minute", First Alert) with a chirp lost, and what a slowed hold hid
+    @staticmethod
+    def eol(minutes, lost=(), f=3300, amp=0.2):
+        """`minutes` of five 0.1 s chirps 0.1 s apart once a minute; `lost` = (minute, chirp) pairs not heard."""
+        x = quiet(1)
+        for m in range(minutes):
+            chirps = [quiet(0.1) if (m, i) in lost else tone(0.1, freq=f, amp=amp) for i in range(5)]
+            minute = np.concatenate([np.concatenate([c, quiet(0.1)]) for c in chirps])
+            x = np.concatenate([x, minute, quiet(60 - len(minute) / sc.SR)])
+        return x
+
+    def test_end_of_life_chirps_with_a_chirp_lost_are_not_an_alarm(self):
+        own = np.random.default_rng(36)
+        # ... and music masking a chirp in three minutes running (the replay's chirp table): the middle one of the first
+        # leaves four heard over five slots
+        for lost in (((4, 0),), ((4, 4),), ((4, 4), (5, 4)), ((0, 0),), ((0, 4),), ((3, 1), (4, 4), (5, 4))):
+            x = self.eol(9, lost)
+            self.assertEqual(run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1], [], lost)
+
+    def test_end_of_life_chirps_losing_an_end_chirp_minutes_running_are_not_an_alarm(self):
+        # PR 86 secondary review: an end chirp lost three minutes running made two clean four-beep groups a minute apart
+        # with no run of five left in the 3 minutes kept (0.6 false alarms a day at 5% chirp loss); a lone burst of five
+        # within FIVE_MEMORY_S refuses the pair, so it takes ten minutes running
+        own = np.random.default_rng(40)
+        for ends in ((0,) * 8, (4,) * 8, (0, 4, 0, 4, 4, 0, 0, 4)):
+            x = self.eol(12, tuple((3 + i, c) for i, c in enumerate(ends)))
+            self.assertEqual(run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1], [], ends)
+
+    def test_end_of_life_chirps_heard_only_in_part_are_not_an_alarm(self):
+        # out-of-sample replay: in a room where the detector itself misses chirps, no whole burst of five is heard for
+        # minutes, then two four-beep minutes in a row made a pair; bursts on their own one and two periods before it
+        # say something has been beeping once a minute (Detector._chirping)
+        own = np.random.default_rng(43)
+        lost = {(m, c) for m, cs in enumerate([(0, 2), (1, 3, 4), (0, 4), (2,), (1, 2), (0, 3), (3, 4), (1,), (0, 2)])
+                for c in cs} | {(9, 4), (10, 0)}
+        x = self.eol(12, lost)
+        self.assertEqual(run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1], [])
+
+    def long_slowed(self, n=20, beeps=None, amps=None, fast=0, extra=(), seed=44, lead=None):
+        """`fast` fast cycles, then `n` slowed groups 60.7 s apart at 3300 Hz: group i has `beeps[i]` of its four
+        (default 4) at amplitude `amps[i]` (default 0.2); `extra` = (seconds, amplitude) beeps added anywhere. With no
+        fast phase the first group comes SLOW_LEAD in: the detector has heard two empty slowed slots before it (an alarm
+        heard only once slowed from a detector's start is never trusted on its earlier bursts: _chirping).
+        Returns (events, end of the last group)."""
+        own = np.random.default_rng(seed)
+        lead = lead or (1.0 + fast * 5.7 + 5.0 if fast else SLOW_LEAD)
+        x = np.concatenate([quiet(1)] + ([pattern(0.1, 0.1, 4, 5.0, fast, freq=3300)] if fast else [])
+                           + [quiet(lead - 1.0 - fast * 5.7 + n * 60.7 + 160)])
+        for i in range(n):
+            for b in range(4):
+                if b < (beeps or {}).get(i, 4):
+                    at = int((lead + i * 60.7 + b * 0.2) * sc.SR)
+                    x[at:at + int(0.1 * sc.SR)] += tone(0.1, freq=3300, amp=(amps or {}).get(i, 0.2))
+        for at, amp in extra:
+            x[int(at * sc.SR):int(at * sc.SR) + int(0.1 * sc.SR)] += tone(0.1, freq=3300, amp=amp)
+        return run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1], T + lead + (n - 1) * 60.7 + 0.7
+
+    def test_a_long_slowed_alarm_with_damaged_groups_is_caught_and_held(self):
+        # the PR 86 round-2 review's probes, 20 groups: once two of a real alarm's groups went by unpaired, the cadence
+        # check (_chirping) refused every later pair, so it was never caught or never came back while it sounded
+        lead = SLOW_LEAD
+        cases = {
+            "2nd group heard as 3 beeps": dict(beeps={1: 3}),
+            "1st and 3rd groups as 3 beeps": dict(beeps={0: 3, 2: 3}),
+            "a blip between groups 1-2 and 2-3": dict(extra=((lead + 30, 0.2), (lead + 91, 0.2))),
+            "an echo piece after the 2nd group": dict(extra=((lead + 60.7 + 0.8, 0.08),)),
+            "9 dB quieter from group 4 (a door closed)": dict(amps={i: 0.2 * 10 ** (-9 / 20) for i in range(3, 20)}),
+            "groups 6 and 7 as 3 beeps mid-alarm": dict(beeps={5: 3, 6: 3}),
+            "a fast phase, then slowed groups 1 and 2 as 3 beeps": dict(fast=8, beeps={0: 3, 1: 3}),
+        }
+        for name, kw in cases.items():
+            ev, last = self.long_slowed(**kw)
+            starts = [e for e in ev if e["type"] == "start"]
+            self.assertTrue(starts, name)
+            # sounding at its last group: the last start is open then and ends with it
+            self.assertEqual(ev[-1]["type"], "end", name)
+            self.assertAlmostEqual(ev[-1]["end"], last, delta=0.5, msg=name)
+            self.assertLess(starts[-1]["start"], last - 60, name)
+
+    def test_a_chirper_that_mostly_loses_its_fifth_chirp(self):
+        # the PR 86 round-3 review: "5 chirps every minute" with the fifth chirp lost most minutes is four-beep bursts a
+        # minute apart; 223e4f6 trusted their share of whole groups once no five had been heard for 10 minutes (4.3 CO
+        # alarms a day at 80%). Fives only at bursts 0 and 12, 30 bursts.
+        fives = (0, 12)
+        def fifth(lead):
+            return tuple((lead + i * 60.7 + 0.8, 0.2) for i in fives)
+        # heard from its middle (a detector start): never an alarm
+        ev, _ = self.long_slowed(n=30, extra=fifth(1.0), lead=1.0)
+        self.assertEqual([e for e in ev if e["type"] == "start"], [])
+        # heard from its first burst: its first two bursts pair like an alarm heard only once slowed (as on 4ea7aaa), and
+        # it stays that one alarm, never starting again
+        ev, _ = self.long_slowed(n=30, extra=fifth(SLOW_LEAD))
+        self.assertLessEqual(len([e for e in ev if e["type"] == "start"]), 1)
+
+    def test_a_stopped_slowed_alarm_is_never_held_by_a_chirp(self):
+        # the PR 86 round-4 review: a low-battery chirp near the alarm's pitch and level every 40-60 s held a slowed
+        # alarm that had stopped open for good (no end in 23 minutes): a stuck happening-now moment and a possible false
+        # "still sounding". Bursts heard in part hold it only on its cadence, two to four beeps, and never past
+        # PART_HOLD_S after its last whole group.
+        own = np.random.default_rng(45)
+        stop = SLOW_LEAD + 5 * 60.7 + 0.7
+        def chirps(every, beeps):
+            x = np.concatenate([quiet(1), quiet(stop - 1 + 25 * 60)])
+            for i in range(6):
+                for b in range(4):
+                    at = int((SLOW_LEAD + i * 60.7 + b * 0.2) * sc.SR)
+                    x[at:at + int(0.1 * sc.SR)] += tone(0.1, freq=3300, amp=0.2)
+            t = stop + 30
+            while t < stop + 23 * 60:
+                for b in range(beeps):
+                    at = int((t + b * 0.2) * sc.SR)
+                    x[at:at + int(0.1 * sc.SR)] += tone(0.1, freq=3250, amp=0.18)
+                t += every
+            return run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1]
+        # one chirp every 40, 50 or 60 s; two beeps a burst right on the alarm's own cadence
+        for every, beeps in ((40, 1), (50, 1), (60, 1), (60.7, 2)):
+            ev = chirps(every, beeps)
+            self.assertEqual([e["type"] for e in ev if e["type"] in ("start", "end")], ["start", "end"], (every, beeps))
+            end = [e for e in ev if e["type"] == "end"][0]["end"]
+            self.assertLessEqual(end, T + stop + sc.PART_HOLD_S + 1, (every, beeps))
+            self.assertFalse([e for e in ev if e["type"] == "heard" and e["heard"] > T + stop + sc.PART_HOLD_S + 1])
+
+    def test_an_open_alarm_says_when_it_was_last_heard(self):
+        # "heard" records (alarms.ts: "still sounding" only after a group newer than the first push); start and end
+        # carry it too
+        ev = run(np.concatenate([quiet(1)] + [np.concatenate([pattern(0.1, 0.1, 4, 0.0, 1, freq=3300)[: int(0.7 * sc.SR)],
+                                                              quiet(60)]) for _ in range(3)] + [quiet(160)]), heard=True)[1]
+        self.assertEqual([e["type"] for e in ev], ["start", "heard", "end"])
+        self.assertAlmostEqual(ev[0]["heard"], T + 61.7 + 0.7, delta=0.3)
+        self.assertAlmostEqual(ev[1]["heard"], T + 1 + 2 * 60.7 + 0.7, delta=0.3)
+        self.assertEqual(ev[2]["heard"], ev[2]["end"])
+
+    def test_a_fast_alarm_under_an_open_slowed_one_starts_again(self):
+        # PR 86 secondary review: the same unit alarming fast again inside the 144 s hold refreshed the slowed alarm
+        # silently (main gives it a start, and the app a "sounding again")
+        own = np.random.default_rng(41)
+        group = pattern(0.1, 0.1, 4, 0.0, 1, freq=3300)[: int(0.7 * sc.SR)]
+        x = np.concatenate([quiet(1)] + [np.concatenate([group, quiet(60)]) for _ in range(3)] + [quiet(15)]
+                           + [pattern(0.1, 0.1, 4, 5.0, 10, freq=3300), quiet(60)])
+        ev = run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1]
+        self.assertEqual([e["type"] for e in ev], ["start", "end", "start", "end"])
+        self.assertGreaterEqual(ev[2]["quiet"], 10)  # alarms.ts AGAIN_QUIET: people hear it again
+
+    def test_two_slowed_alarms_are_one_track(self):
+        # PR 86 secondary review: each one's pair ended the other and started its own every 20-40 s
+        own = np.random.default_rng(42)
+        x = quiet(400)
+        for f, at in ((3000, 1.0), (3400, 21.0)):
+            g = pattern(0.1, 0.1, 4, 0.0, 1, freq=f)[: int(0.7 * sc.SR)]
+            for k in range(6):
+                i = int((at + k * 60.7) * sc.SR)
+                x[i:i + len(g)] += g
+        ev = run(np.concatenate([x, quiet(160)]) + own.normal(0, 0.01, len(x) + 160 * sc.SR).astype(np.float32))[1]
+        self.assertEqual([e["type"] for e in ev], ["start", "end"])
+
+    def test_a_real_co_alarm_during_chirps_with_a_chirp_lost_is_confirmed_at_once(self):
+        # the review's probe: 11 min of chirps with one lost, a real CO alarm at another pitch from 400 s
+        own = np.random.default_rng(37)
+        x = self.eol(11, ((1, 4),))
+        real = pattern(0.1, 0.1, 4, 5.0, 30, freq=3000, amp=0.5)
+        x[int(400 * sc.SR):int(400 * sc.SR) + len(real)] += real
+        ev = [e for e in run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1] if e["type"] == "start"]
+        self.assertEqual([(e["label"], abs(e["freq"] - 3000) < 100) for e in ev], [("co_alarm", True)])
+        self.assertAlmostEqual(ev[0]["start"], T + 400, delta=0.2)
+
+    def test_an_open_slowed_alarm_never_hides_another_at_another_pitch(self):
+        own = np.random.default_rng(38)
+        group = pattern(0.1, 0.1, 4, 0.0, 1, freq=3300)[: int(0.7 * sc.SR)]
+        x = np.concatenate([quiet(1)] + [np.concatenate([group, quiet(60)]) for _ in range(5)] + [quiet(30)])
+        real = pattern(0.1, 0.1, 4, 5.0, 20, freq=3000, amp=0.5)
+        x[int(130 * sc.SR):int(130 * sc.SR) + len(real)] += real
+        ev = run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1]
+        starts = [e for e in ev if e["type"] == "start"]
+        # confirmed at its second group, as main does (main's pass pairs it with the slowed group 7.6 s before it)
+        mine = [e for e in starts if abs(e["freq"] - 3000) < 100]
+        self.assertTrue(mine, ev)
+        self.assertLessEqual(mine[0]["start"], T + 130.2)
+
+    def test_a_whole_slowed_group_missed_keeps_one_alarm(self):
+        own = np.random.default_rng(39)
+        group = pattern(0.1, 0.1, 4, 0.0, 1, freq=3300)[: int(0.7 * sc.SR)]
+        gap = quiet(60.0)
+        x = np.concatenate([quiet(1), group, gap, group, gap, quiet(0.7), gap, group, gap, group, quiet(160)])
+        ev = run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1]
+        self.assertEqual([e["type"] for e in ev], ["start", "end"])
+
+    def test_a_timer_between_two_slowed_groups_stops_the_pair(self):
+        own = np.random.default_rng(34)
+        group = pattern(0.1, 0.1, 4, 0.0, 1, freq=3300)[: int(0.7 * sc.SR)]
+        timer = np.tile(np.concatenate([tone(0.1, freq=3310), quiet(0.9)]), 10)
+        x = np.concatenate([quiet(1), group, quiet(25), timer, quiet(25), group, quiet(80)])
+        self.assertEqual(run(x + own.normal(0, 0.01, len(x)).astype(np.float32))[1], [])
 
     def test_close_ends_an_open_alarm(self):
         d, ev = run(noisy(pattern(0.5, 0.5, 3, 1.5, 3)))

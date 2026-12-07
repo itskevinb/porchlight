@@ -3,12 +3,13 @@ import { BackButton } from "../components/Nav";
 import { Group, Row } from "../components/SettingsUi";
 import { clock, dayLabel, lastUsed } from "../format";
 import { goBack } from "../router";
+import { inHouse } from "../zone";
 
 // Settings → Off-site copies (admins): on or off and why, the bucket, what is waiting, the last copy, failures, and the
 // recent copies with how long the bucket keeps them (apps/server/src/offsite.ts, GET /api/offsite/status).
 
 const mb = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : `${Math.max(1, Math.round(b / 1e3))} kB`);
-const date = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const date = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", ...inHouse() });
 const parts = (n: number) => `${n} ${n === 1 ? "part" : "parts"}`;
 
 export function OffsitePage() {

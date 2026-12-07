@@ -25,6 +25,15 @@ export interface StorageInfo {
   cameras: { id: string; name: string; bytes: number | null; oldest: number | null; days: number | null; eventsOnly: boolean }[];
 }
 
+/**
+ * The zone the apps show times in (`me.timeZone`), or undefined to leave each phone on its own. UTC counts as not set:
+ * it is what a container gets when nobody chose (the Docker starter's TZ default), and switching a phone that showed its
+ * own local time to UTC would be wrong for nearly every house (PR 85 secondary review). Pick a zone in Settings → This
+ * install, or TZ in Docker's .env, to have every phone show house time.
+ */
+export const appTimeZone = (tz: string | undefined): string | undefined =>
+  tz && validTimeZone(tz) && !/^(Etc\/)?(UTC|UCT|GMT|Zulu|Universal|Greenwich)([+-]0)?$/i.test(tz) ? tz : undefined;
+
 export const validTimeZone = (tz: string) => {
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: tz });

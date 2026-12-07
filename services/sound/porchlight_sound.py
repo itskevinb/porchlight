@@ -332,6 +332,8 @@ class Listener(threading.Thread):
                                  name=f"snapshot-{ev['id']}", daemon=True).start()
             except RuntimeError as e:
                 print(f"[{self.id}] no picture for {ev['id']}: {e}", flush=True)
+        if ev["type"] == "heard":
+            return  # an open alarm still heard (the app's reminder reads it): once every HEARD_EVERY_S, not logged
         extra = f" score {ev['score']}" if "score" in ev and ev["label"] not in ("smoke_alarm", "co_alarm") else ""
         print(f"[{self.id}] {ev['type']} {ev['label']} {ev['id']} level {ev.get('level')} dBFS{extra}", flush=True)
 

@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 
-// scripts/test-all.sh is the only gate before a push to main or a deploy: there is no CI on GitHub (2026-11-30:
+// scripts/test-all.sh is the only gate before a push (any branch) or a deploy: there is no CI on GitHub (2026-11-30:
 // Actions needs a paid plan on this private repo). So it must run every Python suite in the repo and every check CI
 // used to run (TEST-7). scripts/ isn't in the public export, so this only runs in the private repo.
 const ROOT = path.join(import.meta.dirname, "../../..");

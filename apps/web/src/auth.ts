@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { setClock12 } from "./format";
+import { setHouseZone } from "./zone";
 import { http } from "./http";
 import { resetClientState } from "./reset";
 
@@ -19,6 +20,7 @@ export interface Me {
   cameras: string[]; // what this person can see
   clock: "12" | "24";
   tiles: string[]; // Now page camera order (ids); empty = the install's order
+  timeZone?: string | null; // the house's: every time shown is in it (zone.ts, WEB-19); absent from an older server
 }
 
 // `failed`: the server couldn't be reached (or answered an error) at start; the app says so and keeps trying.
@@ -33,7 +35,10 @@ function set(s: State) {
   if (s.kind === "out") lastUser = null;
   if (s.kind === "in") lastUser = s.me.id;
   state = s;
-  if (s.kind === "in") setClock12(s.me.clock === "12");
+  if (s.kind === "in") {
+    setClock12(s.me.clock === "12");
+    setHouseZone(s.me.timeZone);
+  }
   listeners.forEach((l) => l());
 }
 
@@ -108,6 +113,8 @@ export async function siteAnswered(alive: () => boolean = () => true): Promise<b
 let retry: ReturnType<typeof setTimeout> | undefined;
 
 /** Who's signed in. Called at start, and again by "Try again" (or every 5 s) while the server can't be reached. */
+let meAt = 0; // when /me last answered, for backInView
+
 export async function loadMe() {
   clearTimeout(retry);
   await siteLoaded;
@@ -115,6 +122,7 @@ export async function loadMe() {
     const r = await realFetch("/api/auth/me", { headers: { accept: "application/json" } });
     if (r.status === 401) return set({ kind: "out" });
     if (!r.ok) throw new Error(String(r.status));
+    meAt = Date.now();
     set({ kind: "in", me: ((await r.json()) as { user: Me }).user });
   } catch {
     // server unreachable or failing: App says so (with Try again) and this tries again shortly on its own
@@ -131,6 +139,12 @@ const signedIn = (r: { user: Me }) => {
 
 /** 12- or 24-hour clock for this person (every device they sign in on, and Ask's answers). */
 /** The Now page's camera order for this person (every device they sign in on). */
+/** The app shown again (another tab, back from the home screen): /me again, at most once a minute, so a house zone or
+ *  clock changed elsewhere since the page loaded shows without a reload. */
+export function backInView(now = Date.now()) {
+  if (state.kind === "in" && now - meAt >= 60_000) void loadMe();
+}
+
 export const setTileOrder = (tiles: string[]) => post<{ user: Me }>("/api/auth/me", { tiles }, "PATCH").then(signedIn);
 export const setClock = (clock: "12" | "24") => post<{ user: Me }>("/api/auth/me", { clock }, "PATCH").then(signedIn);
 

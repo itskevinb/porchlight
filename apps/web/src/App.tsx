@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, type ComponentType } from "react";
-import { loadMe, useAuth } from "./auth";
+import { backInView, loadMe, useAuth } from "./auth";
 import { SignInPage } from "./pages/SignIn";
 import { Nav } from "./components/Nav";
 import { Link, parse, usePath } from "./router";
@@ -70,6 +70,9 @@ export function App() {
   const auth = useAuth();
   useEffect(() => {
     loadMe();
+    const shown = () => document.visibilityState === "visible" && backInView();
+    document.addEventListener("visibilitychange", shown);
+    return () => document.removeEventListener("visibilitychange", shown);
   }, []);
 
   useEffect(() => {

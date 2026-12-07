@@ -17,6 +17,7 @@ export interface Track {
   snapDir?: string; // that snapshots/ folder (the detector's, or the sound service's)
   kind?: "sound"; // heard by the camera (services/sound: smoke / CO, glass, barks): grouped apart, one label per moment
   quiet?: number; // smoke / CO: seconds of audio before it with none of its beeps (alarms.ts: "sounding again" or a flap)
+  heard?: number; // smoke / CO: when its latest group was heard (alarms.ts: "still sounding" only after a newer one)
 }
 
 export interface TrackGroup {

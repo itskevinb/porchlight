@@ -1,0 +1,386 @@
+# Porchlight patch 0004: a config preload whose source fails when go2rtc starts is tried again (5 s, doubling to
+# every 5 min) until it starts, instead of never. A config mistake is logged once, not retried. Writes no config
+# file: a DELETE of a preload still being retried answers 200 and only ends the retry. Each try dials without the
+# preload lock and drops its reader if the API deleted or added that preload meanwhile. Version +porchlight.3.
+# Tests: internal/streams/preload_retry_test.go (go test -run Preload ./internal/streams/). Needs patch 0002.
+diff --git a/internal/streams/streams.go b/internal/streams/streams.go
+--- a/internal/streams/streams.go
++++ b/internal/streams/streams.go
+@@ -45,6 +45,8 @@
+ 		for name, rawQuery := range cfg.Preload {
+ 			if err := AddPreload(name, rawQuery); err != nil {
+ 				log.Error().Err(err).Caller().Send()
++				// Porchlight patch 0004: a source that failed is tried again until it starts (preload_retry.go)
++				startPreloadRetry(name, rawQuery, err)
+ 			}
+ 		}
+ 	})
+diff --git a/internal/streams/api.go b/internal/streams/api.go
+--- a/internal/streams/api.go
++++ b/internal/streams/api.go
+@@ -162,6 +162,10 @@
+ 		}
+ 
+ 	case "DELETE":
++		// Porchlight patch 0004: a config preload still being retried just stops; no config file is touched
++		if cancelPreloadRetry(src) {
++			return
++		}
+ 		if err := DelPreload(src); err != nil {
+ 			http.Error(w, err.Error(), http.StatusInternalServerError)
+ 			return
+diff --git a/internal/app/app.go b/internal/app/app.go
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -115,7 +115,7 @@
+ 			// Format: 1.9.13+dev.753d661[.dirty]
+ 			// Compatible with "awesomeversion" and "packaging.version" from python.
+ 			// Version will be larger than the previous release, but smaller than the next release.
+-			Version += "+porchlight.2" // Porchlight build: mDNS responder patch (pkg/mdns/server.go), LAN guard (internal/api/lan.go)
++			Version += "+porchlight.3" // Porchlight build: mDNS responder patch (pkg/mdns/server.go), LAN guard (internal/api/lan.go), preload retry (internal/streams/preload_retry.go)
+ 		}
+ 	}
+ 	return
+diff --git a/internal/streams/preload_retry.go b/internal/streams/preload_retry.go
+new file mode 100644
+--- /dev/null
++++ b/internal/streams/preload_retry.go
+@@ -0,0 +1,121 @@
++package streams
++
++import (
++	"fmt"
++	"net/url"
++	"strings"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/probe"
++)
++
++// Porchlight patch 0004. go2rtc adds each config preload once, 1 s after it starts, and gave up for good when the
++// stream's source failed then: a camera that answered 404 while go2rtc started left its preload off until the next
++// restart. A preload whose source failed is now tried again after 5 s, doubling to every 5 min, until it starts.
++//   - Only source failures are retried. A config mistake (no such stream, a bad query, codecs that never match) is
++//     logged once and left: retrying it would dial the camera every 5 min for nothing.
++//   - Nothing here writes a config file. The API's PUT /api/preload writes the FIRST config (a HomeKit state file on
++//     some installs); a DELETE of a preload still being retried only ends the retry (api.go) and answers 200.
++//   - A try dials without preloadsMu (so /api/preload never waits on a camera), then keeps its reader only if the retry
++//     still owns the name: one deleted or added through the API meanwhile wins and the try's reader is removed again.
++var (
++	preloadRetryFirst = 5 * time.Second
++	preloadRetryMax   = 5 * time.Minute
++	preloadRetrying   = map[string]bool{} // under preloadsMu
++	preloadTry        = tryPreload
++	preloadSleep      = time.Sleep
++)
++
++// preloadConfigError: an AddPreload error that trying again can't fix.
++func preloadConfigError(rawQuery string, err error) bool {
++	if _, perr := url.ParseQuery(rawQuery); perr != nil {
++		return true
++	}
++	msg := err.Error()
++	return strings.Contains(msg, "stream not found") || strings.Contains(msg, "codecs not matched")
++}
++
++func startPreloadRetry(name, rawQuery string, err error) {
++	if preloadConfigError(rawQuery, err) {
++		log.Error().Err(err).Str("stream", name).Msg("[streams] preload not retried: fix its config")
++		return
++	}
++	preloadsMu.Lock()
++	if preloadRetrying[name] {
++		preloadsMu.Unlock()
++		return
++	}
++	preloadRetrying[name] = true
++	preloadsMu.Unlock()
++	go retryPreload(name, rawQuery)
++}
++
++// cancelPreloadRetry: true if name was only being retried (no reader yet); the retry ends.
++func cancelPreloadRetry(name string) bool {
++	preloadsMu.Lock()
++	defer preloadsMu.Unlock()
++	if !preloadRetrying[name] || preloads[name] != nil {
++		return false
++	}
++	delete(preloadRetrying, name)
++	return true
++}
++
++func retryPreload(name, rawQuery string) {
++	delay := preloadRetryFirst
++	for {
++		preloadSleep(delay)
++		again, err := preloadTry(name, rawQuery)
++		if !again {
++			preloadsMu.Lock()
++			delete(preloadRetrying, name)
++			preloadsMu.Unlock()
++			if err != nil {
++				log.Error().Err(err).Str("stream", name).Msg("[streams] preload not retried: fix its config")
++			}
++			return
++		}
++		if delay *= 2; delay > preloadRetryMax {
++			delay = preloadRetryMax
++		}
++		log.Warn().Err(err).Str("stream", name).Dur("next", delay).Msg("[streams] preload retry failed")
++	}
++}
++
++// tryPreload makes one attempt. again: try later (the source failed); err with !again: a config mistake.
++func tryPreload(name, rawQuery string) (again bool, err error) {
++	if rawQuery == "" {
++		rawQuery = "video&audio" // as AddPreload
++	}
++	query, err := url.ParseQuery(rawQuery)
++	if err != nil {
++		return false, err
++	}
++
++	preloadsMu.Lock()
++	owned := preloadRetrying[name] && preloads[name] == nil
++	preloadsMu.Unlock()
++	if !owned {
++		return false, nil // deleted or added through the API
++	}
++
++	stream := Get(name)
++	if stream == nil {
++		return false, fmt.Errorf("streams: stream not found: %s", name)
++	}
++	cons := probe.Create("preload", query)
++	if err = stream.AddConsumer(cons); err != nil { // the dial: no lock held
++		return !preloadConfigError(rawQuery, err), err
++	}
++
++	preloadsMu.Lock()
++	defer preloadsMu.Unlock()
++	if !preloadRetrying[name] || preloads[name] != nil {
++		stream.RemoveConsumer(cons) // the API deleted or added it while this dialled: the API's wins
++		return false, nil
++	}
++	preloads[name] = &Preload{stream: stream, Cons: cons, Query: rawQuery}
++	delete(preloadRetrying, name)
++	log.Info().Str("stream", name).Msg("[streams] preload started on retry")
++	return false, nil
++}
+diff --git a/internal/streams/preload_retry_test.go b/internal/streams/preload_retry_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/streams/preload_retry_test.go
+@@ -0,0 +1,212 @@
++package streams
++
++import (
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/internal/app"
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/stretchr/testify/require"
++)
++
++// Porchlight patch 0004.
++
++func resetRetry(t *testing.T) {
++	oldTry, oldSleep := preloadTry, preloadSleep
++	t.Cleanup(func() {
++		preloadTry, preloadSleep = oldTry, oldSleep
++		preloadsMu.Lock()
++		preloadRetrying = map[string]bool{}
++		preloads = map[string]*Preload{}
++		preloadsMu.Unlock()
++	})
++}
++
++func TestPreloadRetryBacksOffUntilTheSourceStarts(t *testing.T) {
++	resetRetry(t)
++	var waits []time.Duration
++	tries := 0
++	preloadSleep = func(d time.Duration) { waits = append(waits, d) }
++	preloadTry = func(name, rawQuery string) (bool, error) {
++		require.Equal(t, "porch_hd", name)
++		require.Equal(t, "video", rawQuery)
++		if tries++; tries < 9 {
++			return true, errors.New("streams: exec/pipe: EOF method DESCRIBE failed: 404")
++		}
++		return false, nil
++	}
++	preloadRetrying["porch_hd"] = true
++	retryPreload("porch_hd", "video")
++
++	s := time.Second
++	require.Equal(t, []time.Duration{5 * s, 10 * s, 20 * s, 40 * s, 80 * s, 160 * s, 300 * s, 300 * s, 300 * s}, waits)
++	require.False(t, preloadRetrying["porch_hd"])
++}
++
++func TestPreloadRetryGivesUpOnAConfigMistake(t *testing.T) {
++	resetRetry(t)
++	tries := 0
++	preloadSleep = func(time.Duration) {}
++	preloadTry = func(string, string) (bool, error) { tries++; return false, errors.New("streams: stream not found: x") }
++	preloadRetrying["x"] = true
++	retryPreload("x", "")
++	require.Equal(t, 1, tries)
++	require.False(t, preloadRetrying["x"])
++}
++
++func TestPreloadConfigErrorsAreNotRetried(t *testing.T) {
++	resetRetry(t)
++	require.True(t, preloadConfigError("", errors.New("streams: stream not found: x")))
++	require.True(t, preloadConfigError("", errors.New("streams: codecs not matched: video:H264 => video:JPEG")))
++	require.True(t, preloadConfigError("video=%zz", errors.New("invalid URL escape")))
++	require.False(t, preloadConfigError("video", errors.New("streams: exec/pipe: EOF\nmethod DESCRIBE failed: 404 Not Found")))
++	require.False(t, preloadConfigError("", errors.New("streams: dial tcp 10.0.0.5:554: i/o timeout")))
++
++	startPreloadRetry("x", "", errors.New("streams: stream not found: x"))
++	startPreloadRetry("y", "", errors.New("streams: codecs not matched: a => b"))
++	require.Empty(t, preloadRetrying)
++}
++
++func TestPreloadRetryRunsOneGoroutineAtMost(t *testing.T) {
++	resetRetry(t)
++	started := make(chan string, 4)
++	block := make(chan struct{})
++	preloadSleep = func(time.Duration) { <-block }
++	preloadTry = func(name, _ string) (bool, error) { started <- name; return false, nil }
++	down := errors.New("streams: exec/pipe: EOF")
++	startPreloadRetry("porch_hd", "", down)
++	startPreloadRetry("porch_hd", "", down)
++	close(block)
++	require.Equal(t, "porch_hd", <-started)
++	select {
++	case n := <-started:
++		t.Fatalf("second retry for %s", n)
++	case <-time.After(100 * time.Millisecond):
++	}
++}
++
++// A camera that fails `down` times and then answers, and calls during() on each dial (with no lock held by go2rtc).
++type retryCam struct {
++	core.Connection
++	stop chan struct{}
++}
++
++func (c *retryCam) Start() error { <-c.stop; return nil }
++func (c *retryCam) Stop() error  { close(c.stop); return nil }
++
++func flakyStream(t *testing.T, name string, down int, during func()) *Stream {
++	scheme := "retry" + name
++	HandleFunc(scheme, func(url string) (core.Producer, error) {
++		if during != nil {
++			during()
++		}
++		if down > 0 {
++			down--
++			return nil, errors.New("method DESCRIBE failed: 404 Not Found")
++		}
++		media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly,
++			Codecs: []*core.Codec{{Name: core.CodecH264, ClockRate: 90000, PayloadType: core.PayloadTypeRAW}}}
++		return &retryCam{Connection: core.Connection{Medias: []*core.Media{media}}, stop: make(chan struct{})}, nil
++	})
++	stream, err := New(name, scheme+":cam")
++	require.NoError(t, err)
++	t.Cleanup(func() { Delete(name) })
++	return stream
++}
++
++// go2rtc's own path against a source that fails twice (the wedged camera) and then answers: the reader ends up on the
++// stream as at a clean start.
++func TestPreloadRetryWithTheRealStream(t *testing.T) {
++	resetRetry(t)
++	stream := flakyStream(t, "retry_hd", 2, nil)
++	var waits []time.Duration
++	preloadSleep = func(d time.Duration) { waits = append(waits, d) }
++
++	err := AddPreload("retry_hd", "video") // the start-up attempt, as in Init
++	require.Error(t, err)
++	require.False(t, preloadConfigError("video", err))
++	preloadRetrying["retry_hd"] = true
++	retryPreload("retry_hd", "video")
++
++	require.Equal(t, []time.Duration{5 * time.Second, 10 * time.Second}, waits) // failed once more, then started
++	require.Contains(t, GetPreloads(), "retry_hd")
++	require.Len(t, stream.consumers, 1)
++	require.NoError(t, DelPreload("retry_hd"))
++	require.Len(t, stream.consumers, 0)
++}
++
++func TestPreloadRetryGivesUpOnAMissingStream(t *testing.T) {
++	resetRetry(t)
++	sleeps := 0
++	preloadSleep = func(time.Duration) { sleeps++ }
++	preloadRetrying["nowhere"] = true
++	retryPreload("nowhere", "")
++	require.Equal(t, 1, sleeps)
++	require.False(t, preloadRetrying["nowhere"])
++}
++
++// A DELETE that lands while a try is dialling wins: the try's reader comes off again. The DELETE runs from inside the
++// dial, so this also proves /api/preload isn't blocked meanwhile (it would deadlock).
++func TestPreloadRetryDeletedWhileDialling(t *testing.T) {
++	resetRetry(t)
++	preloadSleep = func(time.Duration) {}
++	stream := flakyStream(t, "dial_hd", 0, func() {
++		w := httptest.NewRecorder()
++		apiPreload(w, httptest.NewRequest("DELETE", "/api/preload?src=dial_hd", nil))
++		require.Equal(t, http.StatusOK, w.Code)
++	})
++	preloadRetrying["dial_hd"] = true
++	retryPreload("dial_hd", "video")
++	require.NotContains(t, GetPreloads(), "dial_hd")
++	require.Len(t, stream.consumers, 0)
++	require.False(t, preloadRetrying["dial_hd"])
++}
++
++// A preload added through the API while a try dials is the one kept.
++func TestPreloadRetryAddedWhileDialling(t *testing.T) {
++	resetRetry(t)
++	preloadSleep = func(time.Duration) {}
++	var stream *Stream
++	stream = flakyStream(t, "put_hd", 0, func() {
++		preloadsMu.Lock()
++		preloads["put_hd"] = &Preload{stream: stream, Query: "video&audio"}
++		preloadsMu.Unlock()
++	})
++	preloadRetrying["put_hd"] = true
++	retryPreload("put_hd", "video")
++	require.Equal(t, "video&audio", GetPreloads()["put_hd"].Query)
++	require.Len(t, stream.consumers, 0) // the try's reader was taken off again
++	require.False(t, preloadRetrying["put_hd"])
++}
++
++// DELETE /api/preload of one still being retried: 200, the retry ends, and the config file (the first config can be a
++// HomeKit state file) is left exactly as it was.
++func TestPreloadDeleteOfARetryNeverWritesTheConfig(t *testing.T) {
++	resetRetry(t)
++	dir := t.TempDir()
++	path := filepath.Join(dir, "state.yaml")
++	body := []byte("homekit:\n  porch_hd:\n    pin: 000-00-000\npreload:\n  porch_hd: video\n")
++	require.NoError(t, os.WriteFile(path, body, 0600))
++	old := app.ConfigPath
++	app.ConfigPath = path
++	t.Cleanup(func() { app.ConfigPath = old })
++
++	preloadRetrying["porch_hd"] = true
++	w := httptest.NewRecorder()
++	apiPreload(w, httptest.NewRequest("DELETE", "/api/preload?src=porch_hd", nil))
++	require.Equal(t, http.StatusOK, w.Code)
++	require.False(t, preloadRetrying["porch_hd"])
++	got, err := os.ReadFile(path)
++	require.NoError(t, err)
++	require.Equal(t, body, got)
++
++	// no retry and no preload: upstream's answer is unchanged
++	w = httptest.NewRecorder()
++	apiPreload(w, httptest.NewRequest("DELETE", "/api/preload?src=porch_hd", nil))
++	require.Equal(t, http.StatusInternalServerError, w.Code)
++}

@@ -1,5 +1,7 @@
 // Pure helpers for the Camera page's scrub strip (components/Scrubber.tsx).
 
+import { partsAt, startOfDay, zonedTime } from "./zone";
+
 export interface Span {
   start: number;
   end: number;
@@ -21,21 +23,21 @@ export function tickStep(secondsVisible: number, widthPx: number, minPx = 64): n
   return STEPS.find((s) => s / perPx >= minPx) ?? STEPS.at(-1)!;
 }
 
-/** Tick times in [from, to], on round local times (14:00, 14:15…), so they line up with the clock on the wall. */
+/** Tick times in [from, to], on round house times (14:00, 14:15…), so they line up with the clock on the wall. */
 export function ticks(from: number, to: number, step: number): number[] {
-  const d = new Date(from * 1000);
   const out: number[] = [];
   if (step >= 3600 && step % 3600 === 0) {
     // hour steps by the clock, day by day: absolute steps from midnight were an hour off the grid after a DST change (WEB-31)
     const seen = new Set<number>();
-    for (let day = new Date(d.getFullYear(), d.getMonth(), d.getDate()); day.getTime() / 1000 <= to; day = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1))
+    const d = partsAt(from);
+    for (let n = 0; zonedTime(d.year, d.month, d.day + n) <= to; n++)
       for (let h = 0; h < 24; h += step / 3600) {
-        const t = new Date(day.getFullYear(), day.getMonth(), day.getDate(), h).getTime() / 1000;
-        if (t >= from && t <= to && !seen.has(t)) seen.add(t), out.push(t); // an hour that doesn't exist (spring) maps onto the next
+        const t = zonedTime(d.year, d.month, d.day + n, h);
+        if (t >= from && t <= to && !seen.has(t)) seen.add(t), out.push(t); // an hour that doesn't exist (spring) maps onto a neighbour
       }
-    return out;
+    return out.sort((a, b) => a - b);
   }
-  const midnight = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000;
+  const midnight = startOfDay(from);
   for (let t = midnight + Math.ceil((from - midnight) / step) * step; t <= to; t += step) out.push(t);
   return out;
 }

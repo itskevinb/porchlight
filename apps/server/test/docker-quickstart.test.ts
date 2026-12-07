@@ -38,6 +38,11 @@ describe("3.1: the install steps work as pasted", () => {
 });
 
 describe("3.2: the starter config has no placeholder invite address", () => {
+  it("docker/porchlight.json fixes no time zone: the app's comes from TZ in .env (PR 85 secondary review)", () => {
+    expect(JSON.parse(read("docker/porchlight.json")).ask?.timeZone).toBeUndefined();
+    expect(read("docker/compose.yml")).toMatch(/TZ: \$\{TZ:-UTC\}/);
+  });
+
   it("docker/porchlight.json sets no auth.publicUrl (invite links use the admin's own address)", () => {
     expect(JSON.parse(read("docker/porchlight.json")).auth.publicUrl).toBeUndefined();
   });

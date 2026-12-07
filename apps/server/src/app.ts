@@ -23,6 +23,7 @@ import { FaceError, FacesUnavailable, titleWithNames, type FaceService } from ".
 import { historySync, type History } from "./history.js";
 import type { Feedback } from "./feedback.js";
 import { offStatus, type Offsite, type OffsiteStatus } from "./offsite.js";
+import { appTimeZone } from "./site.js";
 import { starRoutes, type StarStore } from "./stars.js";
 import { CLOUDFLARE_SETTING, clientAddress, fromCloudflare, fromOutside as outsideTheHouse, LAN_SETTING, lanAddresses, proxyTrust, type HomeNet } from "./homenet.js";
 import { originCheck } from "./origin.js";
@@ -385,7 +386,7 @@ export function createApp(parts: AppParts) {
       res.setHeader("Cache-Control", "public, max-age=300");
       res.type("application/json").send(JSON.stringify({ webcredentials: { apps } }));
     });
-    app.use("/api/auth", authRoutes({ store: auth, rpId: config.auth.rpId, origins: config.auth.origins, publicUrl: config.auth.publicUrl, cameras: allIds, peers, audit }));
+    app.use("/api/auth", authRoutes({ store: auth, rpId: config.auth.rpId, origins: config.auth.origins, publicUrl: config.auth.publicUrl, cameras: allIds, peers, audit, timeZone: appTimeZone(config.ask.timeZone) }));
     app.use(["/api", "/go2rtc"], requireSession(auth));
   }
   if (push) app.use("/api/push", push.router);

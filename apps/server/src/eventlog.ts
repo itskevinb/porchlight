@@ -6,7 +6,7 @@ import type { Track } from "./grouping.js";
 // new bytes, so polling every few seconds stays cheap. "start" and "end" records for one id merge into a Track.
 
 interface Rec {
-  type: "start" | "end" | "zones";
+  type: "start" | "end" | "zones" | "heard";
   id: string;
   camera: string;
   label: string;
@@ -21,6 +21,7 @@ interface Rec {
   snapshot?: string;
   kind?: string;
   quiet?: number; // smoke / CO start: seconds of audio heard before it with none of its beeps (services/sound)
+  heard?: number; // smoke / CO: when its latest group was heard ("heard" records while it sounds; start and end too)
 }
 
 interface FileState {
@@ -124,6 +125,13 @@ function apply(tracks: Map<string, Track>, line: string, snapDir: string) {
     }
     return;
   }
+  if (r.type === "heard") {
+    // An open smoke / CO alarm still heard (services/sound, every 30 s at most): alarms.ts's "still sounding" needs one
+    // newer than its first push, since a slowed CO alarm's track stays open 144 s after its last group.
+    if (prev && typeof r.heard === "number") prev.heard = Math.max(prev.heard ?? 0, r.heard);
+    return;
+  }
+  if (r.type !== "start" && r.type !== "end") return; // a record this app doesn't know: never a track of its own
   tracks.set(r.id, {
     id: r.id,
     camera: r.camera,
@@ -140,5 +148,8 @@ function apply(tracks: Map<string, Track>, line: string, snapDir: string) {
     snapDir,
     ...(r.kind === "sound" ? { kind: "sound" as const } : {}),
     ...(typeof (r.quiet ?? prev?.quiet) === "number" ? { quiet: (r.quiet ?? prev?.quiet) as number } : {}),
+    ...(typeof r.heard === "number" || typeof prev?.heard === "number"
+      ? { heard: Math.max(r.heard ?? 0, prev?.heard ?? 0) }
+      : {}),
   });
 }

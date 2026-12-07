@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { useAuth } from "../auth";
+import { loadMe, useAuth } from "../auth";
 import { BackButton } from "../components/Nav";
 import { Group, Row } from "../components/SettingsUi";
 import { goBack } from "../router";
 import { http } from "../http";
+import { inHouse } from "../zone";
 
 // This install (admins): the house's time zone and the Claude API key. Saving restarts the app for a few seconds.
 
@@ -24,7 +25,29 @@ interface Site {
 
 const LIMITS = [0, 70, 80, 90, 95];
 const size = (b: number) => (b >= 1e12 ? `${(b / 1e12).toFixed(1)} TB` : b >= 1e9 ? `${Math.round(b / 1e9)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`);
-const since = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const since = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", ...inHouse() });
+
+/**
+ * After a save that restarts the app: wait for the new process (a new boot id, not just any answer: the old one may
+ * still be exiting), then fetch `me` again so every open page shows times in the zone just saved (zone.ts). null
+ * when it hasn't come back after `tries` checks.
+ */
+export async function untilRestarted<S extends { boot: string }>(
+  get: () => Promise<S | null>,
+  before: string | undefined,
+  wait = (ms: number) => new Promise((r) => setTimeout(r, ms)),
+  tries = 60,
+): Promise<S | null> {
+  for (let i = 0; i < tries; i++) {
+    await wait(1500);
+    const s = await get();
+    if (s && s.boot !== before) {
+      await loadMe(); // the zone comes with me (none while it is only UTC: each phone keeps its own)
+      return s;
+    }
+  }
+  return null;
+}
 
 const call = <T,>(method: string, body?: unknown) => http<T>("/api/setup/site", { method, body: body || undefined });
 
@@ -81,18 +104,11 @@ export function InstallPage() {
       await call("PUT", body);
       setKey("");
       setNote(`${done} Restarting…`);
-      // wait for the restarted app (a new boot id), not just any answer: the old one may still be exiting
-      for (let i = 0; i < 60; i++) {
-        await new Promise((r) => setTimeout(r, 1500));
-        const s = await call<Site>("GET").catch(() => null);
-        if (s && s.boot !== before) {
-          setSite(s);
-          setTz(s.timeZone);
-          setNote(done);
-          return;
-        }
-      }
-      setError("The app hasn't come back after 90 seconds. Check its log.");
+      const s = await untilRestarted(() => call<Site>("GET").catch(() => null), before);
+      if (!s) return setError("The app hasn't come back after 90 seconds. Check its log.");
+      setSite(s);
+      setTz(s.timeZone);
+      setNote(done);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -116,7 +132,7 @@ export function InstallPage() {
 
       {site && (
         <>
-          <Group title="Time zone" footer="Used for quiet hours, Ask's answers and the times Claude writes. Your phone shows times in its own zone.">
+          <Group title="Time zone" footer="The web app and the iPhone app show times in this zone on any phone, and quiet hours, Ask's answers and the times Claude writes use it. The Apple Watch app, widgets and Live Activity still use the phone's own zone.">
             <label className="row row-tap">
               <span className="row-text">
                 <span className="row-label">Time zone</span>

@@ -27,9 +27,9 @@ import { createHealth, type Go2rtcStreams } from "./health.js";
 import { homekitRoutes } from "./homekit.js";
 import { createFeedback, FeedbackStore } from "./feedback.js";
 import { createSuggestions, SuggestionStore } from "./suggest.js";
-import { claudeDeliveryJudge, createDeliveryChecker, DeliveryStore } from "./deliveries.js";
+import { claudeDeliveryJudge, createDeliveryChecker, DeliveryStore, STAY_KEEP_AFTER_DAYS, stayStop } from "./deliveries.js";
 import { PackageTracker } from "./packages.js";
-import { cutClip, frameAt, setClipMasks } from "./clips.js";
+import { cutClip, frameAt, frameWhenIdle, setClipMasks } from "./clips.js";
 import { privacyPolygons } from "./privacy.js";
 import { offsiteFromConfig, OffsiteStore, offStatus, type Offsite, type OffsiteStatus } from "./offsite.js";
 import { StarStore } from "./stars.js";
@@ -94,6 +94,9 @@ const audit: AuditFn = auditLog?.record ?? noAudit;
 const admin = (req: Request) => isAdmin(auth, req); // the one admin rule (admin.ts), for the settings routers
 const verdicts = new VerdictStore(path.join(config.stateDir, "verdicts.json"));
 const deliveries = new DeliveryStore(path.join(config.stateDir, "deliveries"));
+// package pictures stay past the pairs' 90 days until STAY_KEEP_AFTER_DAYS after the last camera's `until`, so the
+// months of collecting can be copied off before any of it goes (deploy/README.md, "Package pictures")
+deliveries.keepStayUntil = Math.max(0, ...config.cameras.map((c) => (c.packageFrames ? stayStop(c.packageFrames.until) + STAY_KEEP_AFTER_DAYS * 86400 : 0)));
 // Open packages, worked out from the delivery checks (packages.ts). Checks stored before 2026-12 name no camera: they
 // were all the one deliveries camera's.
 const deliveryCamIds = config.cameras.filter((c) => c.deliveries).map((c) => c.id);
@@ -641,6 +644,8 @@ if (key && describing.length && config.claude.maxPerHour > 0) {
       store: deliveries,
       judge: claudeDeliveryJudge(key, config.claude.model),
       frameAt: (cam, t) => frameAt(path.join(config.recordingsDir, cam.id), t),
+      // package pictures never wait in front of a clip or a delivery check: only when nothing else is cutting
+      stayFrameAt: (cam, t) => frameWhenIdle(path.join(config.recordingsDir, cam.id), t),
       maxPerHour: 30,
       onDelivery: notifier
         ? (m, cam, d) => notifier.onDelivery(m, cam, d)
@@ -651,7 +656,8 @@ if (key && describing.length && config.claude.maxPerHour > 0) {
         ? { at: config.notify.packageReminder, timeZone: config.ask.timeZone, onReminder: (m, cam, pkgs) => notifier.onPackageReminder(m, cam, pkgs, config.ask.timeZone) }
         : undefined,
     }).start();
-    console.log(`delivery check on for ${deliveryCams.map((c) => c.id).join(", ")}; package reminder ${notifier && config.notify?.packageReminder ? `at ${config.notify.packageReminder}` : "off"}`);
+    const pictures = deliveryCams.filter((c) => c.packageFrames).map((c) => `${c.id} until ${c.packageFrames!.until}`);
+    console.log(`delivery check on for ${deliveryCams.map((c) => c.id).join(", ")}; package reminder ${notifier && config.notify?.packageReminder ? `at ${config.notify.packageReminder}` : "off"}; package pictures ${pictures.length ? pictures.join(", ") : "off"}`);
   }
 } else {
   console.log("verifier off (no API key, no camera with describe: true, or maxPerHour 0)");

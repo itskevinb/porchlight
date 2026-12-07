@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { loadJson, saveJson } from "./jsonfile.js";
 import { z } from "zod/v4";
@@ -16,7 +16,9 @@ import type { VerdictStore } from "./verdicts.js";
 // Delivery check. The detector has no package class (COCO has none), so instead: when a real person has left a
 // camera with `deliveries: true` (the porch), compare a frame from just before they arrived with one from just after
 // they left, and ask Claude whether a package was left or taken. Outdoor cameras only (frames go to Claude).
-// Every pair is kept with Claude's answer: that is the training set for a real package detector later.
+// Every pair is kept with Claude's answer: that is the training set for a real package detector later. With a camera's
+// `packageFrames`, each package it saw left also gets a picture every so often while it sits there (stay frames,
+// docs/parcels-plan.md): shadow data only, never sent to Claude, never pushed.
 
 export const DeliveryResult = z.object({
   left: z.boolean(),
@@ -121,7 +123,39 @@ export class DeliveryStore {
     }
   }
 
-  /** A deleted moment: its result and its before/after pictures go. */
+  /**
+   * A stay frame: dataset/<UTC day the package was left>/<id>-stay-<unix second>.jpg. The file is the record (rule 4):
+   * whether a slot is done is read from the folder, so a restart neither loses nor repeats one.
+   */
+  private stayFile(id: string, since: number, t: number): string {
+    return path.join(this.dir!, "dataset", new Date(since * 1000).toISOString().slice(0, 10), `${id}-stay-${Math.round(t)}.jpg`);
+  }
+
+  hasStay(id: string, since: number, t: number): boolean {
+    return !!this.dir && existsSync(this.stayFile(id, since, t));
+  }
+
+  /** Written whole or not at all (a tmp file renamed), so a reader never gets half a picture. */
+  saveStay(id: string, since: number, t: number, jpg: Buffer): void {
+    if (!this.dir) return;
+    const f = this.stayFile(id, since, t);
+    mkdirSync(path.dirname(f), { recursive: true });
+    writeFileSync(`${f}.tmp`, jpg);
+    renameSync(`${f}.tmp`, f);
+  }
+
+  /** Free bytes where the dataset lives (null when unknown or in memory). */
+  freeBytes(): number | null {
+    if (!this.dir) return null;
+    try {
+      const s = statfsSync(this.dir);
+      return Number(s.bavail) * Number(s.bsize);
+    } catch {
+      return null;
+    }
+  }
+
+  /** A deleted moment: its result, its before/after pictures and its stay frames go. */
   forget(id: string, start: number) {
     if (!this.map.delete(id)) return;
     this.version++;
@@ -129,16 +163,75 @@ export class DeliveryStore {
     saveJson(path.join(this.dir, "deliveries.json"), Object.fromEntries(this.map));
     const dayDir = path.join(this.dir, "dataset", new Date(start * 1000).toISOString().slice(0, 10));
     for (const f of [`${id}-before.jpg`, `${id}-after.jpg`, `${id}.json`]) rmSync(path.join(dayDir, f), { force: true });
+    // stay frames sit under the day the package was left (the visit's end): the start's day or, past midnight UTC, the next
+    for (const day of [start, start + 86400].map((t) => new Date(t * 1000).toISOString().slice(0, 10))) {
+      let names: string[];
+      try {
+        names = readdirSync(path.join(this.dir, "dataset", day));
+      } catch {
+        continue;
+      }
+      for (const n of names) if (n.startsWith(`${id}-stay-`)) rmSync(path.join(this.dir, "dataset", day, n), { force: true });
+    }
   }
 
-  private prune(cutoff: number) {
-    const root = path.join(this.dir!, "dataset");
+  /**
+   * Stay frames are kept past the 90 days until this time (unix seconds, 0 = no longer than the pairs): they are
+   * training data collected over months, and the first ones would otherwise go about the day collecting ends, before
+   * they're copied off. index.ts sets it to the latest camera's `until` + STAY_KEEP_AFTER_DAYS.
+   */
+  keepStayUntil = 0;
+
+  /**
+   * Day folders older than the cutoff go; their stay frames only once keepStayUntil has passed. Also run by the stay
+   * pass, which can write first.
+   */
+  prune(cutoff: number, t = Date.now() / 1000) {
+    if (!this.dir) return;
+    const root = path.join(this.dir, "dataset");
+    if (!existsSync(root)) return;
     const oldest = new Date(cutoff * 1000).toISOString().slice(0, 10);
-    for (const day of readdirSync(root)) if (day < oldest) rmSync(path.join(root, day), { recursive: true, force: true });
+    const keepStay = t < this.keepStayUntil;
+    // Never throws: it runs right after a delivery check is stored (set), and a throw there would mark a done check
+    // failed. A day that can't be read or removed (a stray file, a permission) is skipped and tried again next prune.
+    let days: string[];
+    try {
+      days = readdirSync(root);
+    } catch {
+      return;
+    }
+    for (const day of days) {
+      if (day >= oldest) continue;
+      try {
+        if (!keepStay) {
+          rmSync(path.join(root, day), { recursive: true, force: true });
+          continue;
+        }
+        const names = readdirSync(path.join(root, day));
+        for (const n of names) if (!n.includes("-stay-")) rmSync(path.join(root, day, n), { force: true });
+        if (names.every((n) => !n.includes("-stay-"))) rmSync(path.join(root, day), { recursive: true, force: true });
+      } catch {
+        continue;
+      }
+    }
   }
 }
 
 const MAX_ATTEMPTS = 3;
+/** Stay frames: at most this many a pass (each is an ffmpeg run on the recording, beside the clip queue). */
+const STAY_PER_PASS = 3;
+/** Never take stay frames once the disk holding them has less than this free (a small system disk fills up). */
+export const STAY_MIN_FREE = 2 * 1024 ** 3;
+/** Slots older than this are left alone: the recording is likely gone (the porch keeps 5 days). */
+const STAY_LOOKBACK = 4 * 86400;
+/** Stay frames are kept this long after collecting ends (`until`), so they can be copied off for training. */
+export const STAY_KEEP_AFTER_DAYS = 60;
+
+/** The time collecting stops for `until` (a UTC date: its midnight UTC); NaN for a date that doesn't exist. */
+export function stayStop(until: string): number {
+  const stop = Date.parse(`${until}T00:00:00Z`) / 1000;
+  return Number.isFinite(stop) && new Date(stop * 1000).toISOString().slice(0, 10) === until ? stop : NaN;
+}
 
 export function createDeliveryChecker(o: {
   cameras: CameraConfig[];
@@ -147,6 +240,8 @@ export function createDeliveryChecker(o: {
   store: DeliveryStore;
   judge: DeliveryJudge;
   frameAt: (camera: CameraConfig, t: number) => Promise<Buffer | null>;
+  /** Package pictures' frames: never delay anything else ("busy" = try next pass; clips.ts frameWhenIdle). Default frameAt. */
+  stayFrameAt?: (camera: CameraConfig, t: number) => Promise<Buffer | null | "busy">;
   maxPerHour: number;
   /** `sat`: for a pick-up, how long the newest package it took had been there (seconds; packages.ts). */
   onDelivery?: (m: Moment, cam: CameraConfig, d: Delivery & { sat?: number }, after: Buffer) => Promise<unknown>;
@@ -164,6 +259,10 @@ export function createDeliveryChecker(o: {
   const log = o.log ?? ((m: string) => console.log(`[delivery] ${m}`));
   const cams = new Map(o.cameras.filter((c) => c.deliveries && claudeMaySee(c) && c.record).map((c) => [c.id, c]));
   const calls: number[] = [];
+  /** Stay slots that found no picture (no recording, ffmpeg failed): not tried again until a restart. */
+  const stayTried = new Set<string>();
+  /** The last pass found the disk low (logged once when collecting stops, once when it resumes). */
+  let lowDisk = false;
 
   /** A real person came and went, long enough ago that the "after" frame is recorded. */
   function due(m: Moment): boolean {
@@ -214,7 +313,19 @@ export function createDeliveryChecker(o: {
     }
   }
 
+  /** A delivery check / reminder pass is running: package pictures wait for it to end. */
+  let checking = 0;
+
   async function tick(): Promise<number> {
+    checking++;
+    try {
+      return await checkPass();
+    } finally {
+      checking--;
+    }
+  }
+
+  async function checkPass(): Promise<number> {
     if (!cams.size) return 0;
     const ms = await o.source.list({ cameras: [...cams.values()], after: now() - 6 * 3600, limit: 300 });
     const todo = ms.filter((m) => cams.has(m.cameraId) && due(m)).sort((a, b) => a.start - b.start);
@@ -225,7 +336,87 @@ export function createDeliveryChecker(o: {
       await check(m, cams.get(m.cameraId)!);
       n++;
     }
-    return n + (await remind());
+    n += await remind();
+    return n;
+  }
+
+  /**
+   * Stay frames (docs/parcels-plan.md, section 7): for each package a camera with `packageFrames` saw left, a frame from
+   * the recording every `everyMinutes` after it was left, while it is open (not seen taken), for at most `hours`.
+   * No Claude call and no push: pictures only. Slots are taken once their minute is recorded (60 s later), at most
+   * STAY_PER_PASS a pass, and never while the disk has less than STAY_MIN_FREE. Returns the number saved.
+   */
+  async function stay(): Promise<number> {
+    const tr = o.packages;
+    if (!tr || checking) return 0;
+    const t = now();
+    const slots: { p: Package; at: number; cam: CameraConfig }[] = [];
+    for (const cam of cams.values()) {
+      const pf = cam.packageFrames;
+      if (!pf) continue;
+      const stop = stayStop(pf.until); // the schema refuses a date that doesn't exist; this is the second line
+      if (!Number.isFinite(stop)) continue;
+      for (const p of tr.leftSince(cam.id, t - STAY_LOOKBACK - pf.hours * 3600)) {
+        if (p.since >= stop) continue;
+        const end = Math.min(p.until ?? Infinity, p.since + pf.hours * 3600, t - 60);
+        for (let at = p.since + pf.everyMinutes * 60; at <= end; at += pf.everyMinutes * 60) {
+          if (at < t - STAY_LOOKBACK || stayTried.has(`${p.id}:${at}`) || o.store.hasStay(p.id, p.since, at)) continue;
+          slots.push({ p, at, cam });
+        }
+      }
+    }
+    if (!slots.length) return 0;
+    const free = o.store.freeBytes();
+    if (free !== null && free < STAY_MIN_FREE) {
+      metrics.packageFrames.inc({ result: "low_disk" });
+      if (!lowDisk) log(`package pictures stopped: ${(free / 1024 ** 3).toFixed(1)} GB free, under ${STAY_MIN_FREE / 1024 ** 3} GB`);
+      lowDisk = true;
+      return 0;
+    }
+    if (lowDisk) log(`package pictures resumed: ${free === null ? "free space unknown" : `${(free / 1024 ** 3).toFixed(1)} GB free`}`);
+    lowDisk = false;
+    slots.sort((a, b) => a.at - b.at);
+    let saved = 0;
+    const cut = o.stayFrameAt ?? o.frameAt;
+    for (const { p, at, cam } of slots.slice(0, STAY_PER_PASS)) {
+      if (checking) break; // a delivery check started meanwhile: the rest next pass, untouched
+      let jpg: Buffer | null | "busy" = null;
+      try {
+        jpg = await cut(cam, at);
+        if (jpg === "busy") break; // a clip or a delivery check is cutting: this slot next pass, untouched
+      } catch (err) {
+        stayTried.add(`${p.id}:${at}`);
+        metrics.packageFrames.inc({ result: "failed" });
+        log(`${cam.id} ${p.id}: package picture failed: ${err instanceof Error ? err.message : err}`);
+        continue;
+      }
+      if (!jpg) {
+        stayTried.add(`${p.id}:${at}`);
+        metrics.packageFrames.inc({ result: "no_recording" });
+        continue;
+      }
+      // the moment was deleted while the frame was cut: its pictures went with it, never write one back
+      if (!o.store.get(p.id)) continue;
+      try {
+        o.store.saveStay(p.id, p.since, at, jpg);
+      } catch (err) {
+        // not cut again every pass for a write that keeps failing (a full or read-only disk): next app start
+        stayTried.add(`${p.id}:${at}`);
+        metrics.packageFrames.inc({ result: "failed" });
+        log(`${cam.id} ${p.id}: package picture not written: ${err instanceof Error ? err.message : err}`);
+        continue;
+      }
+      metrics.packageFrames.inc({ result: "saved" });
+      saved++;
+    }
+    if (saved) o.store.prune(now() - KEEP_DAYS * 86400, now());
+    return saved;
+  }
+
+  /** The package pictures' own pass: never inside tick, so it never holds up a delivery check or the reminder. */
+  async function stayTick(): Promise<number> {
+    // a failing pass (a full disk) is logged and tried again next pass
+    return stay().catch((e) => (log(`package pictures failed: ${e instanceof Error ? e.message : e}`), 0));
   }
 
   const budgetLeft = () => {
@@ -323,8 +514,25 @@ export function createDeliveryChecker(o: {
         .catch((e) => log(`pass failed: ${e instanceof Error ? e.message : e}`))
         .finally(() => (running = false));
     }, everyMs);
-    return () => clearInterval(t);
+    // package pictures on their own pass, half a period after the checks' (same interval, rule 3: nothing armed at a
+    // wall-clock instant), so the two never start in the same timer turn; it also waits while a check pass runs
+    let picturing = false;
+    let s: ReturnType<typeof setInterval> | null = null;
+    const offset = [...cams.values()].some((c) => c.packageFrames)
+      ? setTimeout(() => {
+          s = setInterval(() => {
+            if (picturing) return;
+            picturing = true;
+            void stayTick().finally(() => (picturing = false));
+          }, everyMs);
+        }, everyMs / 2)
+      : null;
+    return () => {
+      clearInterval(t);
+      if (offset) clearTimeout(offset);
+      if (s) clearInterval(s);
+    };
   }
 
-  return { tick, start };
+  return { tick, stayTick, start };
 }

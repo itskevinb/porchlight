@@ -29,6 +29,23 @@ const Camera = z.object({
   // Delivery check (deliveries.ts): before/after frames of each real visit, Claude says if a package was left/taken.
   // Needs describe + record.
   deliveries: z.boolean().default(false),
+  // Package pictures for a package detector later (docs/parcels-plan.md, section 7): while a package the delivery check
+  // saw left is still open (packages.ts), keep a frame from the recording every `everyMinutes`, for at most `hours`
+  // after it was left, for packages left before `until` (a UTC date: collecting stops by itself). Shadow only: these
+  // frames never go to Claude and nothing is pushed. Needs deliveries. Absent = off.
+  packageFrames: z
+    .object({
+      everyMinutes: z.number().int().min(5).max(240).default(30),
+      hours: z.number().min(1).max(48).default(24),
+      // midnight UTC of this date; a date that doesn't exist (2027-02-30) is refused, never read as "off"
+      until: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((d) => {
+        const t = Date.parse(`${d}T00:00:00Z`);
+        return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === d;
+      }, {
+        message: "until must be a real date (YYYY-MM-DD, UTC)",
+      }),
+    })
+    .optional(),
   // Face recognition (services/search/faces.py): who each person is, from faces an admin named. Needs record (faces
   // come from the full-resolution recording). Runs in the house, so indoor cameras can use it too.
   faces: z.boolean().default(false),
@@ -75,6 +92,8 @@ const Camera = z.object({
 }).refine((c) => !(c.indoor && (c.describe || c.deliveries)), {
   // Rule 7: indoor frames never leave the house. The app's camera page strips these; a hand edit of the file must fail too.
   message: "an indoor camera can't have describe or deliveries: its frames never go to Claude (rule 7)",
+}).refine((c) => !c.packageFrames || c.deliveries, {
+  message: "packageFrames needs deliveries: it keeps pictures of the packages the delivery check saw left",
 });
 
 /** Rule 7 again at each Claude call site, in case a camera list ever skips the schema. */
@@ -282,6 +301,8 @@ const Config = z.object({
 });
 
 export type CameraConfig = z.infer<typeof Camera>;
+/** One camera's schema (tests parse a camera alone). */
+export const CameraSchema = Camera;
 export type Config = z.infer<typeof Config>;
 
 export function loadConfig(path = process.env.PORCHLIGHT_CONFIG ?? "/etc/porchlight/porchlight.json"): Config {

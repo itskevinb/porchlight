@@ -13,11 +13,12 @@ import { goBack } from "../router";
 import { useAction } from "../useAction";
 import { setup, type SetupList } from "../cameras";
 import { SNAPSHOT_EVERY, setTilePrefs, useTilePrefs } from "../tiles";
+import { inHouse } from "../zone";
 
 // Settings: grouped like iOS Settings. Notifications and what alerts you, your passkeys, people (admins), sign-out.
 // A person's own page (Person.tsx) holds their cameras, admin, reset and removal.
 
-export const when = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+export const when = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric", ...inHouse() });
 
 export function camerasLabel(ids: string[] | null, cameras: { id: string; name: string }[]): string {
   if (ids === null) return "All cameras";

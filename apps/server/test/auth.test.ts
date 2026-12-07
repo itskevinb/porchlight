@@ -193,6 +193,38 @@ describe("sign-in over HTTP", () => {
       expect((await (await fetch(`${base}/api/auth/site`)).json()).origins).toEqual(["https://porchlight.example.com"]);
     }));
 
+  it("gives anyone signed in, admin or not, the house's time zone, and never the open /site (WEB-19)", () =>
+    serve(async (base, store) => {
+      const { user } = store.addUser("sam", "Sam", false);
+      const cookie = `porchlight_session=${store.startSession(user.id, "test")}`;
+      const me = await (await fetch(`${base}/api/auth/me`, { headers: { cookie } })).json();
+      expect(me.user.admin).toBe(false);
+      expect(me.user.timeZone).toBe("America/New_York"); // testConfig's ask.timeZone
+      // a PATCH answers with the same person, zone included (the app replaces its copy of `me` with it)
+      const patched = await (await json(base, "/api/auth/me", { clock: "12" }, cookie, "PATCH")).json();
+      expect(patched.user.timeZone).toBe("America/New_York");
+      expect(JSON.stringify(await (await fetch(`${base}/api/auth/site`)).json())).not.toContain("America");
+      expect((await fetch(`${base}/api/auth/me`)).status).toBe(401);
+    }));
+
+  it("sends no zone while the house's is only UTC, so each phone keeps its own (PR 85 secondary review)", async () => {
+    const { appTimeZone } = await import("../src/site.js");
+    for (const tz of ["UTC", "Etc/UTC", "GMT", "Etc/GMT", "Etc/GMT+0", "Zulu", "utc", "Not/AZone", "", undefined]) expect(appTimeZone(tz), String(tz)).toBeUndefined();
+    for (const tz of ["America/Chicago", "Europe/London", "Africa/Abidjan", "Etc/GMT+5"]) expect(appTimeZone(tz)).toBe(tz);
+    const dir = mkdtempSync(path.join(tmpdir(), "porchlight-auth-"));
+    const store = new AuthStore(path.join(dir, "auth.json"));
+    const { app } = createApp({ config: testConfig({ stateDir: dir, auth: testAuth(), ask: { ...testConfig().ask, timeZone: "UTC" } }), source, auth: store });
+    const server = await listenLocal(app);
+    try {
+      const { user } = store.addUser("sam", "Sam", false);
+      const cookie = `porchlight_session=${store.startSession(user.id, "test")}`;
+      const me = await (await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/auth/me`, { headers: { cookie } })).json();
+      expect(me.user.timeZone).toBeNull();
+    } finally {
+      server.close();
+    }
+  });
+
   it("each person picks a 12- or 24-hour clock (24 by default)", () =>
     serve(async (base, store) => {
       const { user } = store.addUser("sam", "Sam", false);

@@ -1,4 +1,5 @@
 import type { Polygon } from "./components/PrivacyMask";
+import { partsAt } from "./zone";
 
 // Snapshot: the frame on screen as a JPEG at the video's own resolution (live view, recordings and the Moment page
 // clip), grabbed from the <video> on a canvas. No server work: it's the picture the browser already has, the exact
@@ -8,11 +9,11 @@ import type { Polygon } from "./components/PrivacyMask";
 // iPhone Safari: a download only reaches Files, so the share sheet opens with the picture ("Save Image" puts it in
 // Photos), like Save clip. Everywhere else it's a plain download.
 
-/** `porch-2026-11-30-213015.jpg`: the camera and the frame's wall-clock time (this device's zone). */
+/** `porch-2026-11-30-213015.jpg`: the camera and the frame's wall-clock time (house time, like every time shown). */
 export function stillName(cameraId: string, epoch: number): string {
-  const d = new Date(epoch * 1000);
+  const d = partsAt(epoch);
   const p = (n: number) => String(n).padStart(2, "0");
-  return `${cameraId}-${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.jpg`;
+  return `${cameraId}-${d.year}-${p(d.month)}-${p(d.day)}-${p(d.hour)}${p(d.minute)}${p(d.second)}.jpg`;
 }
 
 /** What drawing a frame needs from a canvas (a real one in the browser, a fake in the tests). */

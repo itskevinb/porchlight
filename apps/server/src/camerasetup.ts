@@ -480,6 +480,9 @@ export function applyEdit(raw: Raw, e: BaseEdit): Raw {
     }
   }
   out.deliveries = describe && e.deliveries && recorded;
+  // package pictures (deliveries.ts stay frames) aren't on the page: kept while the package check is on, else the
+  // config would refuse the camera (packageFrames needs deliveries)
+  if (!out.deliveries) delete out.packageFrames;
   out.faces = e.faces && e.detect.on && labels.includes("person") && recorded;
   out.sound = e.sound;
   // the file's thresholds for the sounds stay as they are

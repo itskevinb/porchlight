@@ -42,6 +42,7 @@ type Kind = "first" | "again" | "still";
 interface Sent {
   at: number; // its last first/again push
   reminded: boolean; // that push's "still sounding" went
+  heard?: number; // when its alarm's latest group was heard at that push (the sound service's "heard"), if it says
   tracks: string[]; // the alarm tracks it covered
   seen: number; // last listed
   start: number; // the moment's start and end when last listed, for how far back to read
@@ -138,7 +139,9 @@ export function createAlarmAlerts(o: AlarmOptions) {
         if (added.length && (await soundedAgain(m, added))) kind = "again";
         else {
           if (added.length) (s.tracks = [...s.tracks, ...added]), (dirty = true); // a flap: the same alarm going on
-          if (!s.reminded && m.end === null && t - s.at >= REMIND) kind = "still";
+          // "still sounding" only once a group newer than the push was heard: a slowed CO alarm's track stays open
+          // 144 s after its last group (one missed group is not an end), past REMIND (PR 86 secondary review)
+          if (!s.reminded && m.end === null && t - s.at >= REMIND && heardSince(s, await heardOf(m))) kind = "still";
         }
       }
       if (!kind) continue;
@@ -147,7 +150,10 @@ export function createAlarmAlerts(o: AlarmOptions) {
       if (f && t < f.next) continue;
       if (await push(m, cam, kind)) {
         if (kind === "still") s!.reminded = true;
-        else sent.set(m.id, { at: t, reminded: false, tracks: [...m.eventIds], seen: t, start: m.start, end: m.end });
+        else {
+          const heard = await heardOf(m);
+          sent.set(m.id, { at: t, reminded: false, tracks: [...m.eventIds], seen: t, start: m.start, end: m.end, ...(heard === undefined ? {} : { heard }) });
+        }
         failing.delete(key);
         dirty = true;
         n++;
@@ -159,6 +165,22 @@ export function createAlarmAlerts(o: AlarmOptions) {
     }
     if (dirty) save();
     return n;
+  }
+
+  // When the moment's alarm was last heard, if its tracks say (the sound service's "heard"); undefined when unsure.
+  async function heardOf(m: Moment): Promise<number | undefined> {
+    if (!o.source.tracksOf) return undefined;
+    try {
+      const hs = (await o.source.tracksOf(m)).map((x) => x.heard).filter((h): h is number => typeof h === "number");
+      return hs.length ? Math.max(...hs) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // A group heard since the push: when either side doesn't say (an older sound service, a push saved before), push.
+  function heardSince(s: Sent, heard: number | undefined): boolean {
+    return typeof s.heard !== "number" || heard === undefined || heard > s.heard;
   }
 
   // New tracks in a pushed alarm's moment: a real "again" when one of them came after AGAIN_QUIET of silence, or says
