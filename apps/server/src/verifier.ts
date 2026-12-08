@@ -1,5 +1,6 @@
 import { claudeMaySee, type CameraConfig } from "./config.js";
-import { isTransient, type Describer } from "./describer.js";
+import { forCamera, type ByCamera } from "./claudemodel.js";
+import { isTransient, type Describer, type DescribeResult } from "./describer.js";
 import { isHeard, type Moment } from "./moments.js";
 import type { MomentSource, VerifyInput } from "./source.js";
 import type { Verdict, VerdictStore } from "./verdicts.js";
@@ -15,7 +16,7 @@ import { metrics } from "./metrics.js";
 export interface VerifierOptions {
   cameras: CameraConfig[];
   source: MomentSource;
-  describer: Describer;
+  describer: ByCamera<Describer>; // per camera: claudemodel.ts
   store: VerdictStore;
   maxPerHour: number;
   lookbackSeconds?: number; // only moments that started within this window (default 6 h)
@@ -40,6 +41,43 @@ const PERSON_CHECK_AFTER_END_S = 60;
  * across key changes and app restarts. Nothing pushes on them.
  */
 export const trackVerdictId = (track: string) => `track:${track}`;
+
+/** What Claude's `actual` may be for each detector label (services/detect COCO91: "car" is also COCO's motorcycle, bus and
+ * truck, "animal" COCO's other animals). Every label the detector gives has a row. Person and car accept each other,
+ * as before this rule (PR 87 review): a person on a motorcycle or in a car's open door is still worth the alert, and
+ * none were seen in the reference install's 30 days to measure a change on. */
+const SAME_KIND: Record<string, readonly string[]> = {
+  person: ["person", "car"],
+  car: ["car", "person"],
+  dog: ["dog"],
+  cat: ["cat"],
+  animal: ["dog", "cat", "other_animal"],
+};
+
+/** The `actual` answers that name a real, live kind of thing. The others (package, object_or_decoration) are vague. */
+const REAL_KINDS: ReadonlySet<string> = new Set(["person", "dog", "cat", "other_animal", "car"]);
+
+/** Claude names a real thing of another kind than the label (a dog for a person). Not for vague answers: a motorcycle
+ * answered object_or_decoration, or a person carrying a parcel answered package, is still the checked kind. */
+export const otherRealKind = (label: string, actual: string | undefined): boolean =>
+  !!actual && REAL_KINDS.has(actual) && !(SAME_KIND[label] ?? [label]).includes(actual);
+
+/**
+ * A verdict from Claude's answer. An answer of "is_real true, actual dog" for a person track is a real dog, not a
+ * person: verified, it would push and count as a person (presence, the doorbell, Home Assistant), so it is hushed
+ * (rule 6: listed, never deleted; `actual` keeps what Claude saw). Only a clearly different real kind hushes; a vague
+ * `actual` keeps Claude's is_real. Phase-0 re-run (2026-12-07, 144 real, 38 false): Sonnet misses 2 → 4 and lets 10 → 7
+ * false ones through, Haiku 2 → 3 and 11 → 9; every extra miss is a dark back-deck figure Claude called a dog.
+ */
+export function statusOf(label: string, res: Pick<DescribeResult, "is_real" | "actual">): Verdict["status"] {
+  if (res.actual === "unclear") return "unsure";
+  return res.is_real && !otherRealKind(label, res.actual) ? "verified" : "hushed";
+}
+
+/** Hushed only because the real thing is of another kind (is_real true): marked `otherKind` on the verdict, so ignore
+ * suggestions can tell it from a plain "not real" hush (a dog Claude says is no person at all, is_real false). */
+export const otherKindOf = (label: string, res: Pick<DescribeResult, "is_real" | "actual">): { otherKind?: true } =>
+  res.is_real && res.actual !== "unclear" && otherRealKind(label, res.actual) ? { otherKind: true } : {};
 
 export function createVerifier(o: VerifierOptions) {
   const now = o.now ?? (() => Date.now() / 1000);
@@ -86,6 +124,7 @@ export function createVerifier(o: VerifierOptions) {
 
   async function verifyOne(m: Moment, cam: CameraConfig, prior?: Verdict): Promise<void> {
     const id = m.id;
+    const describer = forCamera(o.describer, cam);
     calls.push(now());
     const asked = Date.now();
     const recheck = !!prior && prior.status !== "failed";
@@ -94,10 +133,10 @@ export function createVerifier(o: VerifierOptions) {
     try {
       input = await o.source.verifyInput(m);
       if (!input) throw new Error("no snapshot for this moment");
-      const res = await o.describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup });
-      const status: Verdict["status"] = res.actual === "unclear" ? "unsure" : res.is_real ? "verified" : "hushed";
+      const res = await describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup });
+      const status = statusOf(input.label, res);
       const checks = (recheck ? (prior.checks ?? 1) : 0) + 1;
-      const verdict: Verdict = { status, checked: input.label, actual: res.actual, description: res.description.trim(), model: o.describer.model, at: now(), attempts, track: input.key, checks };
+      const verdict: Verdict = { status, checked: input.label, actual: res.actual, description: res.description.trim(), model: describer.model, at: now(), attempts, track: input.key, checks, ...otherKindOf(input.label, res) };
       // kept by track too, whatever the label: presence reads a track's verdict after another track takes the key
       // (a hushed car stays hushed on the vehicle sensor, a verified person counts at once)
       keep(id, verdict, trackVerdictId(input.key));
@@ -121,12 +160,12 @@ export function createVerifier(o: VerifierOptions) {
       }
       if (isTransient(err) && attempts < MAX_ATTEMPTS) {
         // leave a marker so the attempt counts, but keep it eligible for the next pass
-        keep(id, { status: "failed", checked: "", actual: "", description: "", model: o.describer.model, at: now(), attempts });
+        keep(id, { status: "failed", checked: "", actual: "", description: "", model: describer.model, at: now(), attempts });
         metrics.verifierChecks.inc({ result: "retry" });
         log(`${cam.id} ${id}: transient error, will retry: ${msg}`);
         return;
       }
-      keep(id, { status: "failed", checked: "", actual: "", description: msg.slice(0, 200), model: o.describer.model, at: now(), attempts: MAX_ATTEMPTS });
+      keep(id, { status: "failed", checked: "", actual: "", description: msg.slice(0, 200), model: describer.model, at: now(), attempts: MAX_ATTEMPTS });
       metrics.verifierChecks.inc({ result: "failed" });
       // on a camera Claude checks, no verdict means no push: counted so an alert rule says so (CORE-2)
       if (m.severity === "alert") metrics.verifierUnchecked.inc({ camera: cam.id, reason: input ? "failed" : "no_snapshot" });
@@ -173,21 +212,22 @@ export function createVerifier(o: VerifierOptions) {
     const vid = trackVerdictId(track);
     const prior = o.store.get(vid);
     const attempts = (prior?.status === "failed" ? (prior.attempts ?? 0) : 0) + 1;
+    const describer = forCamera(o.describer, cam);
     calls.push(now());
     const asked = Date.now();
     try {
       const input = await o.source.verifyInput({ ...m, key: track });
       if (!input || input.label !== "person") throw new Error("no snapshot for this person");
-      const res = await o.describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup });
-      const status: Verdict["status"] = res.actual === "unclear" ? "unsure" : res.is_real ? "verified" : "hushed";
-      keep(vid, { status, checked: "person", actual: res.actual, description: res.description.trim(), model: o.describer.model, at: now(), attempts, track, extra: true });
+      const res = await describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup });
+      const status = statusOf(input.label, res);
+      keep(vid, { status, checked: "person", actual: res.actual, description: res.description.trim(), model: describer.model, at: now(), attempts, track, extra: true, ...otherKindOf(input.label, res) });
       metrics.verifierChecks.inc({ result: status });
       metrics.verifierLastSuccess.set({}, now());
       log(`${cam.id} ${m.id}: person ${track} (${track === m.key ? "the key, after its moment's check" : `under ${m.objects[0]} key`}) → ${status} (${res.actual}; Claude ${((Date.now() - asked) / 1000).toFixed(1)} s)`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const again = isTransient(err) && attempts < MAX_ATTEMPTS;
-      keep(vid, { status: "failed", checked: "person", actual: "", description: again ? "" : msg.slice(0, 200), model: o.describer.model, at: now(), attempts: again ? attempts : MAX_ATTEMPTS, track, extra: true });
+      keep(vid, { status: "failed", checked: "person", actual: "", description: again ? "" : msg.slice(0, 200), model: describer.model, at: now(), attempts: again ? attempts : MAX_ATTEMPTS, track, extra: true });
       metrics.verifierChecks.inc({ result: again ? "retry" : "failed" });
       log(`${cam.id} ${m.id}: person ${track} ${again ? "hit a transient error, will retry" : "failed"}: ${msg}`);
     }

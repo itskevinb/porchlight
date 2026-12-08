@@ -8,6 +8,8 @@ import { homeNet } from "./homenet.js";
 import { DeletedStore, eraseBacklog, eraseQueued, queueErase, withoutDeleted } from "./deleted.js";
 import { VerdictStore } from "./verdicts.js";
 import { claudeDescriber, claudeMatcher } from "./describer.js";
+import { checkModelsUntilAnswered, modelsInUse, modelsLine, perCamera, strayOverrides } from "./claudemodel.js";
+import Anthropic from "@anthropic-ai/sdk";
 import { createWatcher, WatchStore, watchRoutes } from "./watches.js";
 import { createRecap, RecapStore } from "./recap.js";
 import { createVerifier, trackVerdictId } from "./verifier.js";
@@ -342,7 +344,7 @@ const watcher =
           const u = auth.user(userId);
           return u ? camerasFor(u, config.cameras.map((c) => c.id)) : new Set<string>();
         },
-        matcher: claudeOn ? claudeMatcher(key!, config.claude.model) : undefined,
+        matcher: claudeOn ? perCamera(config.claude, (model) => claudeMatcher(key!, model)) : undefined,
         // paused while someone is home (pause.ts, alerts-only): no alert in your words for that camera either
         deliver: (userId, p, when) => (pause?.alertsPaused(p.camera) ? Promise.resolve(false) : push.sendTo(userId, p, when)),
         publicUrl: notifyUrl,
@@ -624,17 +626,27 @@ const notifier =
     : null;
 console.log(notifier ? `notifications on for ${config.cameras.filter((c) => c.notify).map((c) => c.id).join(", ") || "no camera"}` : "notifications off");
 const describing = config.cameras.filter((c) => c.describe).map((c) => c.id);
+if (key) {
+  const client = new Anthropic({ apiKey: key, maxRetries: 2, timeout: 15_000 });
+  // claudeOn gates every picture check (verifier, delivery judge, the watches' matcher): with maxPerHour 0 none is built
+  const used = modelsInUse(claudeOn ? config.cameras.filter(claudeMaySee) : [], config.claude, config.ask.maxPerHour > 0 ? config.ask.model : undefined);
+  // tried again (backing off to 30 min) until Anthropic answers for each name: a lookup failure is never "unknown"
+  void checkModelsUntilAnswered(used, (model) => client.models.retrieve(model)).catch(() => {});
+}
+for (const id of strayOverrides(config.cameras, config.claude)) {
+  console.error(`[claude] claude.cameras names "${id}", which is no camera: ignored`);
+}
 if (key && describing.length && config.claude.maxPerHour > 0) {
   createVerifier({
     cameras: config.cameras,
     source,
-    describer: claudeDescriber(key, config.claude.model, config.claude.thinking),
+    describer: perCamera(config.claude, (model) => claudeDescriber(key, model, config.claude.thinking)),
     waitSeconds: config.claude.waitSeconds,
     store: verdicts,
     maxPerHour: config.claude.maxPerHour,
     onVerdict: notifier ? notifier.onVerdict : undefined,
   }).start();
-  console.log(`verifier on for ${describing.join(", ")} (${config.claude.model}, max ${config.claude.maxPerHour}/h)`);
+  console.log(`verifier on for ${modelsLine(config.cameras.filter((c) => c.describe), config.claude)} (max ${config.claude.maxPerHour}/h)`);
   const deliveryCams = config.cameras.filter((c) => c.deliveries && c.describe && c.record);
   if (deliveryCams.length) {
     createDeliveryChecker({
@@ -642,7 +654,7 @@ if (key && describing.length && config.claude.maxPerHour > 0) {
       source,
       verdicts,
       store: deliveries,
-      judge: claudeDeliveryJudge(key, config.claude.model),
+      judge: perCamera(config.claude, (model) => claudeDeliveryJudge(key, model)),
       frameAt: (cam, t) => frameAt(path.join(config.recordingsDir, cam.id), t),
       // package pictures never wait in front of a clip or a delivery check: only when nothing else is cutting
       stayFrameAt: (cam, t) => frameWhenIdle(path.join(config.recordingsDir, cam.id), t),

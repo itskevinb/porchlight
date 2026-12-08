@@ -42,6 +42,7 @@ export const metrics = {
   ]), // PorchlightVerifierFailing
   verifierLastSuccess: fam("porchlight_verifier_last_success_timestamp_seconds", "gauge", "When a Claude check last succeeded"),
   verifierUnchecked: fam("porchlight_verifier_unchecked_total", "counter", "Alert moments Claude couldn't check, so nothing was pushed (reason: no_snapshot, failed)"),
+  claudeModelUnknown: fam("porchlight_claude_model_unknown", "gauge", "1 when a configured Claude model name doesn't exist at Anthropic (checked at start; every check on it fails)"), // PorchlightClaudeModelUnknown
   verifierBudgetWaiting: fam("porchlight_verifier_budget_waiting", "gauge", "Moments waiting because the hourly Claude budget is spent (0 = not spent)"),
   pushStoreBroken: fam("porchlight_push_store_broken", "gauge", "1 when push.json couldn't be read and pushes are off (the file is left as it was)"),
   notifications: fam("porchlight_notifications_total", "counter", "Phone pushes by result (sent, failed, nobody = no device wanted it, retry = a failed send that will be tried again)", ["sent", "failed"]), // PorchlightNotifyFailing

@@ -14,6 +14,7 @@ export interface Verdict {
   checks?: number; // Claude calls that ended in a verdict for this moment (re-checks are capped)
   recheckAttempts?: number; // failed re-checks since the last good verdict (a failed re-check keeps that verdict)
   extra?: true; // a person track's own check (verifier.ts trackVerdictId), not a moment's
+  otherKind?: true; // hushed because Claude saw a real thing of another kind (is_real true, verifier.ts otherKindOf)
 }
 
 const KEEP_SECONDS = 30 * 86400;

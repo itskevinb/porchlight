@@ -7,6 +7,7 @@ import { z } from "zod/v4";
 import { claudeMaySee, type CameraConfig } from "./config.js";
 import { clockAt, dayAt, reminderPrompt, type Package, type PackageTracker } from "./packages.js";
 import { minutesAt } from "./rules.js";
+import { forCamera, type ByCamera } from "./claudemodel.js";
 import { isTransient } from "./describer.js";
 import { metrics } from "./metrics.js";
 import type { Moment } from "./moments.js";
@@ -238,7 +239,7 @@ export function createDeliveryChecker(o: {
   source: MomentSource;
   verdicts: VerdictStore;
   store: DeliveryStore;
-  judge: DeliveryJudge;
+  judge: ByCamera<DeliveryJudge>; // per camera: claudemodel.ts
   frameAt: (camera: CameraConfig, t: number) => Promise<Buffer | null>;
   /** Package pictures' frames: never delay anything else ("busy" = try next pass; clips.ts frameWhenIdle). Default frameAt. */
   stayFrameAt?: (camera: CameraConfig, t: number) => Promise<Buffer | null | "busy">;
@@ -278,7 +279,7 @@ export function createDeliveryChecker(o: {
   async function check(m: Moment, cam: CameraConfig) {
     const prior = o.store.get(m.id);
     const attempts = (prior?.attempts ?? 0) + 1;
-    const base = { at: now(), model: o.judge.model, attempts, camera: cam.id, end: m.end! };
+    const base = { at: now(), model: forCamera(o.judge, cam).model, attempts, camera: cam.id, end: m.end! };
     let before: Buffer | null, after: Buffer | null;
     try {
       [before, after] = [await o.frameAt(cam, m.start - 5), await o.frameAt(cam, m.end! + 10)];
@@ -298,7 +299,7 @@ export function createDeliveryChecker(o: {
     while (calls.length && calls[0] < now() - 3600) calls.shift();
     calls.push(now());
     try {
-      const r = await o.judge.judge({ before, after, cameraNote: cam.note ?? cam.name.toLowerCase() });
+      const r = await forCamera(o.judge, cam).judge({ before, after, cameraNote: cam.note ?? cam.name.toLowerCase() });
       const d: Delivery = { ...base, status: "done", ...r, description: r.description.trim() };
       o.store.set(m.id, d, { before, after, camera: cam.id, start: m.start });
       metrics.deliveries.inc({ result: r.left ? "left" : r.taken ? "taken" : "nothing" });
@@ -493,7 +494,7 @@ export function createDeliveryChecker(o: {
     }
     calls.push(now());
     try {
-      const a = await o.judge.judge({ before, after: current, cameraNote: cam.note ?? cam.name.toLowerCase(), prompt: reminderPrompt(cam.note ?? cam.name.toLowerCase()) });
+      const a = await forCamera(o.judge, cam).judge({ before, after: current, cameraNote: cam.note ?? cam.name.toLowerCase(), prompt: reminderPrompt(cam.note ?? cam.name.toLowerCase()) });
       rec(a.taken ? "gone" : "there", a.description.trim());
       metrics.deliveries.inc({ result: a.taken ? "reminder_gone" : "reminder_there" });
       log(`${cam.id} ${p.id}: package left at ${clockAt(p.since, o.reminder!.timeZone)} ${a.taken ? "is gone" : "is still there"} (${a.description.trim()})`);

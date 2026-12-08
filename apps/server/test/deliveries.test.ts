@@ -41,6 +41,21 @@ function setup(moments: Moment[], answer: DeliveryJudge["judge"], frames = true,
 }
 
 describe("delivery checker", () => {
+  it("asks the judge for the visit's camera and records that judge's model", async () => {
+    const verdicts = new VerdictStore(null);
+    verdicts.set("m1", { status: "verified", checked: "person", actual: "person", description: "", model: "m", at: NOW });
+    const store = new DeliveryStore(mkdtempSync(path.join(os.tmpdir(), "porchlight-deliv-")));
+    const asked: string[] = [];
+    const judge = (c: CameraConfig): DeliveryJudge => ({ model: `model-for-${c.id}`, judge: async () => (asked.push(c.id), { left: false, taken: false, description: "" }) });
+    const checker = createDeliveryChecker({
+      cameras: [porch, yard], source: { list: async () => [moment()] } as unknown as MomentSource, verdicts, store, maxPerHour: 10, now: () => NOW, log: () => {},
+      judge, frameAt: async (_c, t) => Buffer.from(`jpeg@${t}`),
+    });
+    expect(await checker.tick()).toBe(1);
+    expect(asked).toEqual(["front_porch"]);
+    expect(store.get("m1")).toMatchObject({ status: "done", model: "model-for-front_porch" });
+  });
+
   it("never sends an indoor camera's frames to Claude, even with describe and deliveries set (rule 7)", async () => {
     let calls = 0;
     const s = setup([moment()], async () => (calls++, { left: true, taken: false, description: "" }), true, [{ ...porch, indoor: true }, yard]);

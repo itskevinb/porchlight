@@ -5,7 +5,8 @@
 //
 // The one way in that the labels alone don't close: Claude checking a "person" track and answering that it is really a
 // dog, yet calling it real (is_real true). 14 of 1,940 verdicts on the reference install did that (all back-yard dogs on the deck,
-// 2026-10-29..11-26); on a camera that pushes, each would have gone out as "Person". isAnimalVerdict catches it.
+// 2026-10-29..11-26); on a camera that pushes, each would have gone out as "Person". isAnimalVerdict catches it. Since
+// 2026-12-07 the verifier hushes any real answer of another kind (verifier.ts statusOf); this stays for verdicts stored before.
 
 export const ANIMAL_LABELS = new Set(["dog", "cat", "animal"]);
 

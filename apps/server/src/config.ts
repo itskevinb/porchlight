@@ -17,6 +17,9 @@ const Camera = z.object({
   describe: z.boolean().default(false),
   // What the camera covers, for the describer's prompt ("the front porch looking out to the street")
   note: z.string().optional(),
+  // A camera's Claude model goes in the top-level claude.cameras, never here (a camera object change restarts the
+  // detector): refused rather than silently ignored
+  claude: z.never({ error: "a camera's Claude model goes in the top-level claude.cameras, by camera id" }).optional(),
   // Continuous recording (deploy/recorder): which go2rtc stream to copy and how many days to keep
   // eventsOnly: keep only segments around detector activity (indoor panels; recorder upkeep prunes the rest)
   record: z
@@ -96,6 +99,8 @@ const Camera = z.object({
   message: "packageFrames needs deliveries: it keeps pictures of the packages the delivery check saw left",
 });
 
+/** Models that take thinking {type: "disabled"} (Haiku 5.5 at effort high or below; the describer runs at low). */
+export const thinkingCanBeOff = (model: string) => /^claude-haiku-/.test(model);
 /** Rule 7 again at each Claude call site, in case a camera list ever skips the schema. */
 export const claudeMaySee = (c: { indoor?: boolean; describe?: boolean }) => !!c.describe && !c.indoor;
 
@@ -176,9 +181,17 @@ const Config = z.object({
       // 30 days (2026-11-24 replay). A hushed key that another track takes over is checked again (verifier.ts).
       waitSeconds: z.number().min(0).max(30).default(0),
       // "disabled" skips Haiku's adaptive thinking (faster). Verdict quality unmeasured: evaluate before switching.
+      // Haiku only: Sonnet 5.5 and Opus 5.5 answer a 400 to it, which would fail every check (refused below).
       thinking: z.enum(["adaptive", "disabled"]).default("adaptive"),
+      // A camera's own model for its picture checks (verifier, delivery judge, alerts in your words), by camera id;
+      // absent = model. Kept here, not in the camera object, so changing it never restarts the detector, sound,
+      // heard or aim services (they fingerprint camera objects). claudemodel.ts
+      cameras: z.record(z.string(), z.string().min(1)).default({}),
     })
-    .prefault({}),
+    .prefault({})
+    .refine((c) => c.thinking !== "disabled" || [c.model, ...Object.values(c.cameras)].every(thinkingCanBeOff), {
+      message: 'claude.thinking "disabled" works only on Haiku models (Sonnet 5.5 and Opus 5.5 refuse it with a 400, which fails every check): use "adaptive", or Haiku for claude.model and every claude.cameras entry',
+    }),
   // Sign-in (auth.ts). Without it the app is open (dev and tests only; the server logs a warning).
   auth: z
     .object({

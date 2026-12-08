@@ -4,6 +4,7 @@ import express, { type Request, type Router } from "express";
 import { z } from "zod";
 import { camerasFor, type Authed } from "./auth.js";
 import { claudeMaySee, type CameraConfig } from "./config.js";
+import { forCamera, type ByCamera } from "./claudemodel.js";
 import { isTransient, type Matcher } from "./describer.js";
 import { isHeard, type Moment } from "./moments.js";
 import type { NotifyPayload } from "./notifier.js";
@@ -109,7 +110,7 @@ export interface WatcherOptions {
   /** Cameras each person can see (accounts). */
   visible: (userId: string) => Set<string>;
   /** Claude's confirmation, on cameras with `describe` (outdoor). Absent: CLIP alone everywhere. */
-  matcher?: Matcher;
+  matcher?: ByCamera<Matcher>; // per camera: claudemodel.ts
   maxChecksPerHour?: number;
   /** Push to one person's devices if their quiet hours and `when` allow it. Resolves false when nothing was sent. */
   deliver: (userId: string, p: NotifyPayload, when: When) => Promise<boolean>;
@@ -167,7 +168,7 @@ export function createWatcher(o: WatcherOptions) {
       }
       checks.push(now());
       try {
-        const res = await o.matcher.match({ text: w.text, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup });
+        const res = await forCamera(o.matcher, cam).match({ text: w.text, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup });
         match = { ...match, status: res.matches ? "confirmed" : "rejected", description: res.description.trim() };
       } catch (err) {
         if (isTransient(err)) scored.delete(track); // retry next pass

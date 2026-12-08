@@ -41,7 +41,7 @@ function matcher(answer: (i: MatchInput) => MatchResult): Matcher & { seen: Matc
 
 const watch = (over: Partial<Watch> = {}): Watch => ({ id: "w1", userId: "u1", text: "a red car", cameras: [], level: "normal", when: "always", on: true, created: NOW - 1000, ...over });
 
-function setup(o: { scores: Record<string, number>; moments: ReturnType<typeof moment>[]; watches?: Watch[]; answer?: (i: MatchInput) => MatchResult; visible?: string[] }) {
+function setup(o: { scores: Record<string, number>; moments: ReturnType<typeof moment>[]; watches?: Watch[]; answer?: (i: MatchInput) => MatchResult; visible?: string[]; picked?: string[] }) {
   const store = new WatchStore(null);
   store.data.watches = o.watches ?? [watch()];
   const search = fakeSearch(o.scores);
@@ -53,7 +53,7 @@ function setup(o: { scores: Record<string, number>; moments: ReturnType<typeof m
     source: memorySource(o.moments),
     search: search.fn,
     visible: () => new Set(o.visible ?? ["front_porch", "kitchen"]),
-    matcher: m,
+    matcher: o.picked ? (c) => (o.picked!.push(c.id), m) : m,
     deliver: async (userId, p, when) => (sent.push({ userId, p, when }), true),
     publicUrl: "https://pl.example",
     now: () => NOW,
@@ -83,6 +83,14 @@ describe("watcher", () => {
     expect(s.store.data.matches.m1[0]).toMatchObject({ watch: "w1", track: "e2", status: "confirmed", pushed: true });
     expect(await s.w.tick()).toBe(0); // nothing new to score, nothing sent twice
     expect(s.sent).toHaveLength(1);
+  });
+
+  it("asks the matcher chosen for the moment's camera", async () => {
+    const picked: string[] = [];
+    const s = setup({ scores: { e1: 0.3 }, moments: [moment({ id: "m1", cameraId: "front_porch", start: NOW - 60, eventIds: ["e1"] })], picked });
+    await s.w.tick();
+    expect(picked).toEqual(["front_porch"]);
+    expect(s.m.seen).toHaveLength(1);
   });
 
   it("goes on CLIP alone indoors (frames never leave the house)", async () => {

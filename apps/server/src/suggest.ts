@@ -17,7 +17,10 @@ import type { Zone, ZoneStore } from "./zones.js";
 // IoU ≥ 0.5); 5 or more in a day make a suggested ignore area around them, and the admins are pushed once. Nothing
 // changes until an admin adds it (a mask in zones.json, which the detector drops before Claude is asked) or ignores it.
 // Safety: no suggestion where Claude verified a real one of that label in the last 14 days (a mask drops anything
-// ≥ 80% inside it, services/detect masked_fraction), and none where an ignore area already is.
+// ≥ 80% inside it, services/detect masked_fraction), and none where an ignore area already is. A hush Claude gave
+// because the thing is real but of another kind (is_real true, a dog checked as a person: the verdict's `otherKind`)
+// is not a false detection: it never counts toward a suggestion and holds one back like a verified one (the mask
+// would hide everything there). A plain "not real" hush (is_real false, whatever `actual` says) counts as before.
 
 export const MIN_REPEATS = 5;
 export const WINDOW = 86400;
@@ -156,8 +159,9 @@ export function createSuggestions(o: SuggestOptions) {
     const byTrack = new Map<string, Verdict>();
     for (const [, v] of o.verdicts.entries()) if (v.track) byTrack.set(v.track, v);
     const recent = o.log.tracks(t - REAL_LOOKBACK, t).filter((x) => byId.has(x.camera) && x.kind !== "sound");
-    const hushed = recent.filter((x) => x.start >= t - WINDOW && byTrack.get(x.id)?.status === "hushed");
-    const real = recent.filter((x) => byTrack.get(x.id)?.status === "verified");
+    const somethingReal = (v: Verdict | undefined) => !!v && v.status === "hushed" && !!v.otherKind;
+    const hushed = recent.filter((x) => x.start >= t - WINDOW && byTrack.get(x.id)?.status === "hushed" && !somethingReal(byTrack.get(x.id)));
+    const real = recent.filter((x) => byTrack.get(x.id)?.status === "verified" || somethingReal(byTrack.get(x.id)));
     const made: Suggestion[] = [];
     let changed = false;
     for (const g of groupByPlace(hushed)) {

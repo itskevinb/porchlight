@@ -6,7 +6,7 @@ import { prompt } from "../src/describer.js";
 import type { Moment } from "../src/moments.js";
 import type { MomentSource } from "../src/source.js";
 import { type Verdict, VerdictStore } from "../src/verdicts.js";
-import { createVerifier, MAX_PERSON_CHECKS, trackVerdictId } from "../src/verifier.js";
+import { createVerifier, otherKindOf, otherRealKind, MAX_PERSON_CHECKS, statusOf, trackVerdictId } from "../src/verifier.js";
 import { memorySource, moment } from "./memory-source.js";
 
 const NOW = 1_800_000_000;
@@ -431,5 +431,123 @@ describe("a person the moment's verdict doesn't cover (PR 81 secondary review)",
     expect(s.d.seen.map((x) => x.label)).toEqual(["person", "person"]);
     expect(s.store.get("m2")).toBeDefined();
     expect(Object.keys(Object.fromEntries(s.store.entries()))).toEqual(["m1", "m2", trackVerdictId("q"), trackVerdictId("p")]);
+  });
+});
+
+describe("Claude's actual must be the kind of thing checked (2026-12-07 comparison: is_real true, actual dog, for a person)", () => {
+  it("a real thing of another kind is hushed, never verified", () => {
+    const real = (label: string, actual: DescribeResult["actual"]) => statusOf(label, { is_real: true, actual });
+    expect(real("person", "person")).toBe("verified");
+    expect(real("person", "dog")).toBe("hushed");
+    for (const a of ["cat", "other_animal"] as const) expect(real("person", a)).toBe("hushed");
+    expect(real("car", "car")).toBe("verified");
+    expect(real("car", "dog")).toBe("hushed");
+    expect(real("dog", "dog")).toBe("verified");
+    expect(real("dog", "cat")).toBe("hushed");
+    expect(real("dog", "person")).toBe("hushed");
+    expect(real("cat", "cat")).toBe("verified");
+    expect(real("cat", "dog")).toBe("hushed");
+    // the detector's "animal" is COCO's other animals: any animal Claude names is one
+    for (const a of ["dog", "cat", "other_animal"] as const) expect(real("animal", a)).toBe("verified");
+    expect(real("animal", "person")).toBe("hushed");
+  });
+
+  it("a vague answer keeps Claude's is_real: a motorcycle on the car label, a person carrying a parcel", () => {
+    const real = (label: string, actual: DescribeResult["actual"]) => statusOf(label, { is_real: true, actual });
+    expect(real("car", "object_or_decoration")).toBe("verified"); // COCO motorcycle, bus, truck are "car" (detect_core COCO91)
+    expect(real("person", "package")).toBe("verified");
+    expect(real("person", "object_or_decoration")).toBe("verified");
+    expect(otherRealKind("person", "package")).toBe(false);
+    expect(otherRealKind("person", undefined)).toBe(false);
+    expect(otherRealKind("bird", "bird")).toBe(false); // a label without a row: the same word only
+    expect(otherRealKind("bird", "other_animal")).toBe(true);
+  });
+
+  it("person and car accept each other, as before the rule (PR 87 review)", () => {
+    const real = (label: string, actual: DescribeResult["actual"]) => statusOf(label, { is_real: true, actual });
+    expect(real("person", "car")).toBe("verified");
+    expect(real("car", "person")).toBe("verified");
+    expect(otherKindOf("person", { is_real: true, actual: "car" })).toEqual({});
+  });
+
+  it("only a hush for a real thing of another kind is marked otherKind; not real and unclear never are", () => {
+    expect(otherKindOf("person", { is_real: true, actual: "dog" })).toEqual({ otherKind: true });
+    expect(otherKindOf("person", { is_real: false, actual: "dog" })).toEqual({});
+    expect(otherKindOf("person", { is_real: true, actual: "person" })).toEqual({});
+    expect(otherKindOf("person", { is_real: true, actual: "unclear" })).toEqual({});
+    expect(otherKindOf("person", { is_real: true, actual: "package" })).toEqual({});
+  });
+
+  it("not real stays hushed and unclear stays unsure, whatever the kind", () => {
+    expect(statusOf("person", { is_real: false, actual: "person" })).toBe("hushed");
+    expect(statusOf("person", { is_real: false, actual: "dog" })).toBe("hushed");
+    expect(statusOf("person", { is_real: true, actual: "unclear" })).toBe("unsure");
+    expect(statusOf("person", { is_real: false, actual: "unclear" })).toBe("unsure");
+  });
+
+  it("a person moment Claude calls a real dog is stored hushed with what Claude saw, and handed on hushed", async () => {
+    const store = new VerdictStore(null);
+    const got: Verdict[] = [];
+    const d = describer((i) => (i.score! > 0.75 ? ok(true, "dog") : ok(true, "person")));
+    const v = createVerifier({ cameras, source: source([review("aa", "porch_cam"), review("b", "porch_cam")]), describer: d, store, maxPerHour: 10, now: () => NOW, log: () => {}, onVerdict: async (_m, _c, x) => void got.push(x) });
+    await v.tick();
+    expect(store.get("aa")).toMatchObject({ status: "hushed", checked: "person", actual: "dog", otherKind: true }); // score 0.81 → dog
+    expect(store.get("b")).toMatchObject({ status: "verified", checked: "person", actual: "person" });
+    expect(store.get("b")?.otherKind).toBeUndefined();
+    expect(store.get(trackVerdictId("ev-aa"))).toMatchObject({ status: "hushed", actual: "dog" }); // presence reads this one
+    expect(got.map((x) => x.status).sort()).toEqual(["hushed", "verified"]);
+  });
+
+  it("a person's own check (under a car's key) that Claude calls a real dog is hushed for that track", async () => {
+    const m: Moment = {
+      id: "m1", cameraId: "front_porch", cameraName: "Front porch", start: NOW - 20, end: null, severity: "alert", reviewed: false,
+      objects: ["car", "person"], zones: [], title: "Car", eventIds: ["c", "p"], key: "c",
+      alertBy: { car: { track: "c", since: NOW - 20, zones: [] }, person: { track: "p", since: NOW - 3, zones: [] } },
+    };
+    const store = new VerdictStore(null);
+    const src: MomentSource = {
+      list: async () => [m], get: async () => null, markReviewed: async () => {}, media: async () => null,
+      verifyInput: async (x) => ({ key: x.key!, label: x.key!.startsWith("c") ? "car" : "person", score: 0.9, frame: Buffer.from(""), closeup: Buffer.from("") }),
+    };
+    const d = describer((i) => ok(true, i.label === "person" ? "dog" : "car"));
+    const v = createVerifier({ cameras, source: src, describer: d, store, maxPerHour: 10, now: () => NOW, log: () => {} });
+    expect(await v.tick()).toBe(2);
+    expect(store.get("m1")).toMatchObject({ status: "verified", checked: "car" });
+    expect(store.get(trackVerdictId("p"))).toMatchObject({ status: "hushed", checked: "person", actual: "dog", extra: true, otherKind: true });
+  });
+
+  it("a car Claude answers person and a person it answers car stay verified (as before)", async () => {
+    const m: Moment = {
+      id: "m1", cameraId: "front_porch", cameraName: "Front porch", start: NOW - 20, end: null, severity: "alert", reviewed: false,
+      objects: ["car", "person"], zones: [], title: "Car", eventIds: ["c", "p"], key: "c",
+      alertBy: { car: { track: "c", since: NOW - 20, zones: [] }, person: { track: "p", since: NOW - 3, zones: [] } },
+    };
+    const store = new VerdictStore(null);
+    const src: MomentSource = {
+      list: async () => [m], get: async () => null, markReviewed: async () => {}, media: async () => null,
+      verifyInput: async (x) => ({ key: x.key!, label: x.key!.startsWith("c") ? "car" : "person", score: 0.9, frame: Buffer.from(""), closeup: Buffer.from("") }),
+    };
+    const d = describer((i) => ok(true, i.label === "person" ? "car" : "person"));
+    const v = createVerifier({ cameras, source: src, describer: d, store, maxPerHour: 10, now: () => NOW, log: () => {} });
+    expect(await v.tick()).toBe(2);
+    expect(store.get("m1")).toMatchObject({ status: "verified", checked: "car", actual: "person" });
+    expect(store.get(trackVerdictId("p"))).toMatchObject({ status: "verified", checked: "person", actual: "car" });
+  });
+});
+
+describe("a model per camera", () => {
+  it("asks each camera's own describer and records its model", async () => {
+    const yard = cam({ id: "back_yard", name: "Back yard", describe: true });
+    const all = [...cameras, yard];
+    const store = new VerdictStore(null);
+    const big = { ...describer(() => ok(true)), model: "big" };
+    const small = { ...describer(() => ok(true)), model: "small" };
+    const pick = (c: CameraConfig) => (c.id === "back_yard" ? small : big);
+    const v = createVerifier({ cameras: all, source: source([review("a", "porch_cam"), review("y", "back_yard")]), describer: pick, store, maxPerHour: 10, now: () => NOW, log: () => {} });
+    expect(await v.tick()).toBe(2);
+    expect(store.get("a")?.model).toBe("big");
+    expect(store.get("y")?.model).toBe("small");
+    expect(big.seen).toHaveLength(1);
+    expect(small.seen).toHaveLength(1);
   });
 });

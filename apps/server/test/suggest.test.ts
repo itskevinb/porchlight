@@ -93,6 +93,34 @@ describe("ignore-area suggestions", () => {
     expect(await w.s.tick()).toEqual([]);
   });
 
+  it("a real dog Claude hushed as a person is no false detection: never counted, and it holds the spot back", async () => {
+    // the verifier marks these otherKind (is_real true, actual dog for a person)
+    const dog = (t: Track) => ({ ...verdict(t.id, "hushed"), actual: "dog", otherKind: true as const });
+    const deck = repeats("d", PUMPKIN, 6);
+    const x = setup(deck, deck.map(dog));
+    expect(await x.s.tick()).toEqual([]);
+    // decorations there would make a suggestion, but a real dog at that spot holds it back (the mask hides every label)
+    const fake = repeats("p", PUMPKIN, 6);
+    const pet = track("pet", [0.52, 0.74, 0.575, 0.925], NOW - 3 * 86400);
+    const y = setup([...fake, pet], [...fake.map((t) => verdict(t.id, "hushed")), dog(pet)]);
+    expect(await y.s.tick()).toEqual([]);
+    // what isn't a real thing still counts: a decoration, a vague "package", or a person Claude called not real
+    for (const actual of ["object_or_decoration", "package", "person"]) {
+      const z = setup(fake, fake.map((t) => ({ ...verdict(t.id, "hushed"), actual })));
+      expect((await z.s.tick()).map((m) => m.count)).toEqual([6]);
+    }
+  });
+
+  it("an ordinary \"not a person, it's a dog\" hush (is_real false) counts and holds nothing back, as before", async () => {
+    // 189 of these on the reference install in 30 days: Claude said no person was there and named the dog. Only otherKind hushes are real.
+    const notReal = (t: Track) => ({ ...verdict(t.id, "hushed"), actual: "dog" });
+    const deck = repeats("d", PUMPKIN, 6);
+    expect((await setup(deck, deck.map(notReal)).s.tick()).map((m) => m.count)).toEqual([6]);
+    const fake = repeats("p", PUMPKIN, 6);
+    const pet = track("pet", [0.52, 0.74, 0.575, 0.925], NOW - 3 * 86400);
+    expect((await setup([...fake, pet], [...fake.map((t) => verdict(t.id, "hushed")), notReal(pet)]).s.tick()).length).toBe(1);
+  });
+
   it("never suggests where Claude verified a real one in the last 14 days", async () => {
     const fake = repeats("p", PUMPKIN, 6);
     const person = track("real", [0.52, 0.74, 0.575, 0.925], NOW - 10 * 86400); // someone standing right there
