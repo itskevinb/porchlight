@@ -479,6 +479,20 @@ describe("where am I", () => {
 });
 
 describe("checkedMoments (presence's moments)", () => {
+  it("the verifier's alertTracks never leave the server: not in /api/moments, nor in presence's moments", async () => {
+    const withTracks = moments.map((m) => ({ ...m, alertTracks: { person: [{ track: m.eventIds[0], since: m.start, end: m.end }] } }));
+    const made = createApp({ config, source: memorySource(withTracks), verdicts: new VerdictStore(null) });
+    const server = await listenLocal(made.app);
+    try {
+      const body = await (await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/moments?limit=50`)).json();
+      expect(body.moments.length).toBeGreaterThan(0);
+      expect(JSON.stringify(body)).not.toContain("alertTracks");
+    } finally {
+      server.close();
+    }
+    expect((await made.checkedMoments(0, 1000)).some((m) => "alertTracks" in m)).toBe(false);
+  });
+
   it("carries the track Claude's verdict is about, so presence applies it to that track only", async () => {
     const verdicts = new VerdictStore(null);
     verdicts.set("r1", { status: "hushed", checked: "dog", actual: "object_or_decoration", description: "a toy", model: "x", at: 1, track: "e1" });

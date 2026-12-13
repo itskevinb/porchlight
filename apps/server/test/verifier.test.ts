@@ -422,6 +422,64 @@ describe("a person the moment's verdict doesn't cover (PR 81 secondary review)",
     expect(s.store.get(trackVerdictId("c"))).toMatchObject({ checked: "car", track: "c" });
   });
 
+  it("every person at the door the moment's verdict doesn't cover gets a check, not only the newest (12-08 15:33 ET)", async () => {
+    // the moment's verdict is about the key, a person across the street; two more walk up to the door, the older first
+    const people = { person: [{ track: "p1", since: NOW - 14, end: null }, { track: "p2", since: NOW - 4, end: null }] };
+    const m = carVisit({ objects: ["person"], key: "k", eventIds: ["k", "p1", "p2"], alertBy: { person: { track: "p2", since: NOW - 4, zones: [] } }, alertTracks: people });
+    const s = setup(() => [m]);
+    s.store.set("m1", verdict({ track: "k" }));
+    expect(await s.v.tick()).toBe(2);
+    expect(s.store.get(trackVerdictId("p1"))).toMatchObject({ status: "verified", track: "p1", extra: true });
+    expect(s.store.get(trackVerdictId("p2"))).toMatchObject({ status: "verified", track: "p2", extra: true });
+    expect(s.pushed).toEqual([]);
+    expect(await s.v.tick()).toBe(0);
+  });
+
+  it("checking every person keeps the limits: MAX_PERSON_CHECKS per moment (open ones first), none for a track gone over a minute, none before waitSeconds", async () => {
+    const many = Array.from({ length: 5 }, (_, i) => ({ track: `p${i}`, since: NOW - 30 + i, end: i === 0 ? NOW - 10 : null }));
+    const m = carVisit({ objects: ["person"], key: "k", eventIds: ["k", ...many.map((x) => x.track)], alertTracks: { person: many } });
+    const s = setup(() => [m]);
+    s.store.set("m1", verdict({ track: "k" }));
+    expect(await s.v.tick()).toBe(MAX_PERSON_CHECKS);
+    expect(["p1", "p2", "p3"].map((t) => s.store.get(trackVerdictId(t))?.extra)).toEqual([true, true, true]); // open ones, oldest first
+    expect(s.store.get(trackVerdictId("p0"))).toBeUndefined();
+    expect(await s.v.tick()).toBe(0);
+    const old = setup(() => [carVisit({ objects: ["person"], key: "k", eventIds: ["k", "g", "n"], alertTracks: { person: [{ track: "g", since: NOW - 200, end: NOW - 61 }, { track: "n", since: NOW - 1, end: null }] } })]);
+    old.store.set("m1", verdict({ track: "k" }));
+    expect(await old.v.tick()).toBe(0); // g left over a minute ago, n turned up 1 s ago (waitSeconds 3)
+    const tight = setup(() => [m], 1);
+    tight.store.set("m1", verdict({ track: "k" }));
+    expect(await tight.v.tick()).toBe(1); // the hourly budget is shared: one call, the rest wait
+  });
+
+  it("an extra check that failed and is retrying keeps its slot: it retries, and the cap of 3 holds", async () => {
+    // p1 (left 10 s ago) was asked once and hit a transient error; three newer people are at the door
+    const four = [{ track: "p1", since: NOW - 30, end: NOW - 10 }, ...[2, 3, 4].map((i) => ({ track: `p${i}`, since: NOW - 20 + i, end: null }))];
+    const m = carVisit({ objects: ["person"], key: "k", eventIds: ["k", ...four.map((x) => x.track)], alertTracks: { person: four } });
+    const s = setup(() => [m]);
+    s.store.set("m1", verdict({ track: "k" }));
+    s.store.set(trackVerdictId("p1"), verdict({ status: "failed", actual: "", attempts: 1, track: "p1", extra: true }));
+    expect(await s.v.tick()).toBe(3);
+    expect(await s.v.tick()).toBe(0);
+    expect(s.store.get(trackVerdictId("p1"))).toMatchObject({ status: "verified", extra: true }); // the retry ran
+    expect(["p2", "p3"].map((t) => s.store.get(trackVerdictId(t))?.status)).toEqual(["verified", "verified"]);
+    expect(s.store.get(trackVerdictId("p4"))).toBeUndefined(); // 3 extras a moment, retries included
+  });
+
+  it("calls in order: a newer moment's own check first, then the person still at the door, then those who left (PR 88 review)", async () => {
+    // two people left the porch 20-50 s ago unchecked; a third is at the door now; a newer moment waits for its check
+    const people = [{ track: "p1", since: NOW - 80, end: NOW - 50 }, { track: "p2", since: NOW - 60, end: NOW - 20 }, { track: "p3", since: NOW - 4, end: null }];
+    const busy = carVisit({ start: NOW - 90, objects: ["person"], key: "k", eventIds: ["k", "p1", "p2", "p3"], alertTracks: { person: people } });
+    const newer = carVisit({ id: "m2", start: NOW - 10, objects: ["person"], key: "q", eventIds: ["q"], alertBy: { person: { track: "q", since: NOW - 10, zones: [] } } });
+    const s = setup(() => [busy, newer]);
+    s.store.set("m1", verdict({ track: "k" }));
+    const order: string[] = [];
+    const keep = s.store.set.bind(s.store);
+    s.store.set = (id: string, v: Verdict, alsoAs?: string) => (order.push(id), keep(id, v, alsoAs));
+    expect(await s.v.tick()).toBe(4);
+    expect(order).toEqual(["m2", trackVerdictId("p3"), trackVerdictId("p1"), trackVerdictId("p2")]);
+  });
+
   it("a person check waits its turn from when that person turned up, not from its moment's start", async () => {
     const parked = carVisit({ start: NOW - 3000 });
     const fresh = carVisit({ id: "m2", start: NOW - 20, objects: ["person"], key: "q", eventIds: ["q"], alertBy: { person: { track: "q", since: NOW - 20, zones: [] } } });

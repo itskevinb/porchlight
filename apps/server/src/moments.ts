@@ -18,6 +18,13 @@ export interface Moment {
    * long nothing of that label had been in view when it started (since the moment's start if it is the first).
    */
   alertBy?: Record<string, { track: string; since: number; zones: string[]; after?: number }>;
+  /**
+   * Per label, every track that made the moment an alert, oldest first (alertBy names only the newest): the verifier
+   * checks each person among them that no verdict covers (verifier.ts `personDue`), so presence never rests on the
+   * 5 s fallback for an older person at the door. Server only: app.ts `checked` drops it from every moment it
+   * serves (/api/moments, search, /api/v1).
+   */
+  alertTracks?: Record<string, { track: string; since: number; end: number | null }[]>;
   zones: string[];
   title: string;
   eventIds: string[];

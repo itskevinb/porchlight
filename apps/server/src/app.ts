@@ -179,6 +179,11 @@ export function createApp(parts: AppParts) {
   }
 
   function checked(m: Moment, names = true): Moment {
+    // the verifier's list of alert tracks (verifier.ts personDue) stays on the server: never in a moment sent out
+    if (m.alertTracks) {
+      m = { ...m };
+      delete m.alertTracks;
+    }
     const off = offsite?.of(m.id);
     if (off) m = { ...m, offsite: off };
     if (stars?.has(m.id)) m = { ...m, starred: true };

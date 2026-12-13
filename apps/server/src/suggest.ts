@@ -29,6 +29,21 @@ const SAME_PLACE = 0.5; // IoU between a group's first box and a new one
 const PAD = 0.15; // of the box's width / height, each side
 const DROPPED = 0.8; // the detector drops a detection this much inside a mask
 const DISMISS_KEEP = 30 * 86400; // an ignored suggestion holds its spot this long
+const ONE_VISIT_S = 30; // the app's moment gap: tracks this close in time are one visit (config momentGapSeconds)
+
+/**
+ * One count per visit for a person's own checks (verifier.ts `extra`, PR 88): every person track the moment's verdict
+ * doesn't cover is checked now, so a decoration tracked several times in one moment would add up to 3 hushes where it
+ * added 1. An extra counts only when no other kept hush of its group is within ONE_VISIT_S of it; the moments' own
+ * verdicts count as before.
+ */
+export function oncePerVisit(tracks: Track[], isExtra: (t: Track) => boolean): Track[] {
+  const kept = tracks.filter((t) => !isExtra(t));
+  for (const t of tracks.filter(isExtra).sort((a, b) => a.start - b.start)) {
+    if (!kept.some((k) => Math.abs(k.start - t.start) <= ONE_VISIT_S)) kept.push(t);
+  }
+  return kept.sort((a, b) => a.start - b.start);
+}
 
 type Box = [number, number, number, number];
 
@@ -164,7 +179,7 @@ export function createSuggestions(o: SuggestOptions) {
     const real = recent.filter((x) => byTrack.get(x.id)?.status === "verified" || somethingReal(byTrack.get(x.id)));
     const made: Suggestion[] = [];
     let changed = false;
-    for (const g of groupByPlace(hushed)) {
+    for (const g of groupByPlace(hushed).map((x) => ({ ...x, tracks: oncePerVisit(x.tracks, (t) => !!byTrack.get(t.id)?.extra) }))) {
       if (g.tracks.length < MIN_REPEATS) continue;
       const area = areaAround(g.tracks.map((x) => x.box));
       const pending = s().find((x) => x.status === "pending" && x.camera === g.camera && iou(x.box, area) >= 0.3);

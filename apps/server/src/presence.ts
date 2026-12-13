@@ -109,6 +109,8 @@ interface Slot {
   live: Map<string, string>;
   /** Tracks that ended while counting: the hold is theirs (a hush of all of them clears at once). */
   held: Set<string>;
+  /** Tracks waiting for Claude last pass. One that ends before it is decided still counts once it is: held from then. */
+  waiting: Set<string>;
   /** When the hold ends (null = not holding). */
   clearAt: number | null;
 }
@@ -119,13 +121,16 @@ export function createPresence(o: PresenceOptions) {
   const cams = o.cameras.filter((c) => c.detect);
   const slots = new Map<string, Slot>(); // `${camera}:${kind}`
   const health = new Map<string, CameraHealthValue>();
-  const eligible = new Map<string, number>(); // track id → when it first counted while waiting for Claude
+  // per kind, track id → when it first counted for that kind while waiting for Claude. By kind: a person first counted
+  // anywhere (activity) who walks into the porch zone later gets their own wait for a verdict there (12-08 15:33 ET:
+  // one entered 14 s after first sighting and turned on at once as no_answer, on activity's old start)
+  const eligible = new Map<StateKind, Map<string, number>>(STATE_KINDS.map((k) => [k, new Map()]));
   const arrived = new Map<string, { camera: string; moment: string; track: string; label: string; check: Check; quiet: boolean }>(); // by moment id at arrival
   const listeners = new Set<(e: PresenceEvent) => void>();
   let first = true;
   let healthAt = 0;
   for (const c of cams) {
-    for (const k of STATE_KINDS) slots.set(`${c.id}:${k}`, { state: off(), live: new Map(), held: new Set(), clearAt: null });
+    for (const k of STATE_KINDS) slots.set(`${c.id}:${k}`, { state: off(), live: new Map(), held: new Set(), waiting: new Set(), clearAt: null });
     health.set(c.id, "unknown");
   }
   for (const c of cams) for (const k of STATE_KINDS) for (const to of ["on", "off"]) metrics.presenceChanges.inc({ camera: c.id, kind: k, to }, 0);
@@ -159,9 +164,10 @@ export function createPresence(o: PresenceOptions) {
    * `verdictTrack` (a Mark incorrect, which has none, the key's label), else that track's own verdict (verifier.ts keeps
    * one per person track: the key's when it was a person, or a check of a person under another key, like a car). Never
    * one borrowed from another track (PR 81 secondary review). A hushed one never counts. Undecided on a camera Claude
-   * checks (the key, or any person): wait up to the timeout from when the track first counted, then `no_answer`.
+   * checks (the key, or any person): wait up to the timeout from when the track first counted for this kind, then
+   * `no_answer`.
    */
-  function gate(c: CameraConfig, m: PresenceMoment, t: Track, at: number): Check | "hushed" | "waiting" {
+  function gate(c: CameraConfig, kind: StateKind, m: PresenceMoment, t: Track, at: number): Check | "hushed" | "waiting" {
     const keyLabel = m.objects[0];
     const v = m.verdict?.status;
     const covers = m.verdictTrack ? m.verdictTrack === t.id : t.label === keyLabel;
@@ -170,8 +176,9 @@ export function createPresence(o: PresenceOptions) {
     const willCheck =
       o.claudeChecks(c) && !isHeard(m) && (t.label === keyLabel ? m.severity === "alert" || keyLabel === "person" : t.label === "person");
     if (!willCheck) return "not_checked";
-    const since = eligible.get(t.id) ?? at;
-    eligible.set(t.id, since);
+    const waits = eligible.get(kind)!;
+    const since = waits.get(t.id) ?? at;
+    waits.set(t.id, since);
     return at - since >= o.verifyTimeoutSeconds ? "no_answer" : "waiting";
   }
 
@@ -217,14 +224,20 @@ export function createPresence(o: PresenceOptions) {
         const slot = slots.get(`${c.id}:${kind}`)!;
         const counting = new Map<string, { track: Track; m: PresenceMoment; check: Check }>();
         const hushed = new Set<string>();
+        const waiting = new Set<string>();
         for (const x of tracks) {
           if (!counts(c, x, kind)) continue;
           const m = momentOf.get(x.id);
           if (!m) continue; // a track no moment holds (onlyInZones outside its zones, a deleted moment)
-          const g = gate(c, m, x, t);
+          const g = gate(c, kind, m, x, t);
           if (g === "hushed") hushed.add(x.id);
-          else if (g !== "waiting") counting.set(x.id, { track: x, m, check: g });
+          else if (g === "waiting") waiting.add(x.id);
+          else counting.set(x.id, { track: x, m, check: g });
         }
+        // a person lost by the tracker while waiting for Claude (the detector writes the end 6 s after the last sighting,
+        // the wait is 5 s): once decided, or the wait runs out, they count like one that ended while counting
+        const wasWaiting = slot.waiting;
+        slot.waiting = waiting;
         const open = [...counting.values()].filter((v) => v.track.end === null);
         const prev = slot.state;
         if (open.length) {
@@ -237,7 +250,7 @@ export function createPresence(o: PresenceOptions) {
           continue;
         }
         // nothing open counts now. Tracks that counted last pass and have ended (not hushed) start the hold, from now
-        for (const id of slot.live.keys()) {
+        for (const id of [...slot.live.keys(), ...wasWaiting]) {
           const v = counting.get(id);
           if (v && v.track.end !== null) {
             slot.held.add(id);
@@ -275,7 +288,7 @@ export function createPresence(o: PresenceOptions) {
       healthPass(t);
     }
     const keep = new Set(all.filter(recent).map((x) => x.id));
-    for (const id of [...eligible.keys()]) if (!keep.has(id)) eligible.delete(id);
+    for (const waits of eligible.values()) for (const id of [...waits.keys()]) if (!keep.has(id)) waits.delete(id);
     first = false;
     return state();
   }

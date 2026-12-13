@@ -169,6 +169,85 @@ describe("presence: a person at the front door", () => {
     expect(st.activity).toMatchObject({ on: true, check: "not_checked" }); // something is in view
   });
 
+  it("a person seen first on the street gets their own 5 s wait when they walk into the porch zone (12-08 15:33 ET)", async () => {
+    // activity counted them from their first sighting; the person kind's wait for Claude starts only when they count there
+    const s = setup();
+    await s.at(0);
+    s.w.tracks.push(track("a", { start: T0, zones: [] }));
+    await s.at(1);
+    await s.at(10);
+    expect(s.p.state()[0].activity).toMatchObject({ on: true, check: "no_answer" }); // activity waited its own 5 s
+    expect(s.person().on).toBe(false);
+    s.w.tracks[0].zones = ["front_porch"]; // walks up to the door 14 s after first sighting
+    await s.at(14);
+    expect(s.person().on).toBe(false); // waiting for Claude, not no_answer at once
+    await s.at(18.9);
+    expect(s.person().on).toBe(false);
+    s.w.verdicts.a = verified; // the verifier's answer, 5 s after they reached the door
+    await s.at(19);
+    expect(s.person()).toMatchObject({ on: true, check: "verified", since: T0 + 19 });
+    // and with no answer at all: no_answer only 5 s after they reached the door
+    const t = setup();
+    await t.at(0);
+    t.w.tracks.push(track("b", { start: T0, zones: [] }));
+    await t.at(1);
+    await t.at(10);
+    t.w.tracks[0].zones = ["front_porch"];
+    await t.at(14);
+    await t.at(18.9);
+    expect(t.person().on).toBe(false);
+    await t.at(19);
+    expect(t.person()).toMatchObject({ on: true, check: "no_answer", since: T0 + 19 });
+  });
+
+  it("a person lost by the tracker while waiting for Claude still turns on (no_answer) when the wait runs out, then holds", async () => {
+    // first seen on the street, reaches the porch at 14 s and is lost there; the detector writes the end at 18.5 s
+    const s = setup();
+    await s.at(0);
+    s.w.tracks.push(track("a", { start: T0, zones: [] }));
+    await s.at(1);
+    s.w.tracks[0].zones = ["front_porch"];
+    await s.at(14);
+    s.w.tracks[0].end = T0 + 14;
+    await s.at(18.6);
+    expect(s.person().on).toBe(false); // still inside the 5 s wait
+    await s.at(19.2);
+    expect(s.person()).toMatchObject({ on: true, check: "no_answer", clearAt: T0 + 49.2 });
+    await s.at(49.2);
+    expect(s.person().on).toBe(false);
+    // the same with Claude answering after the track ended: on at the answer; hushed: never on
+    for (const [v, on] of [[verified, true], [hushed, false]] as const) {
+      const t = setup();
+      await t.at(0);
+      t.w.tracks.push(track("b", { start: T0, zones: ["front_porch"] }));
+      await t.at(1);
+      t.w.tracks[0].end = T0 + 1;
+      await t.at(3);
+      t.w.verdicts.b = v;
+      await t.at(4);
+      expect(t.person().on).toBe(on);
+      if (on) expect(t.person()).toMatchObject({ check: "verified", clearAt: T0 + 34 });
+    }
+  });
+
+  it("a track gone from the log forgets its wait for every kind: back again, it waits its full 5 s", async () => {
+    const s = setup();
+    await s.at(0);
+    const a = track("a", { start: T0 });
+    s.w.tracks.push(a);
+    await s.at(1); // person and activity both start waiting
+    s.w.tracks.splice(0); // deleted, or out of the log
+    await s.at(3);
+    s.w.tracks.push(a);
+    await s.at(5);
+    await s.at(9.9);
+    expect(s.person().on).toBe(false);
+    expect(s.p.state()[0].activity.on).toBe(false);
+    await s.at(10);
+    expect(s.person()).toMatchObject({ on: true, check: "no_answer" });
+    expect(s.p.state()[0].activity).toMatchObject({ on: true, check: "no_answer" });
+  });
+
   it("a car counts only parked in the driveway (dwell kept); on a camera Claude doesn't check, at once", async () => {
     const s = setup({ claude: false });
     await s.at(0);

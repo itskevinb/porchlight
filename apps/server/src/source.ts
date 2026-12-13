@@ -74,9 +74,11 @@ export function detectorSource(o: {
     const crossed = [...new Set(g.tracks.flatMap((t) => t.crossed ?? []))].filter((id) => drawn.has(id)).sort();
     // per label, its newest alert track: a person who came after a pause or after the car is news from then
     const alertBy: NonNullable<Moment["alertBy"]> = {};
+    const alertTracks: NonNullable<Moment["alertTracks"]> = {};
     const pick: Record<string, { start: number; score: number }> = {};
     for (const t of g.tracks) {
       if (!(isAlert(t, r) || ALWAYS_ALERT.has(t.label) || heardAlert(t, cam))) continue;
+      (alertTracks[t.label] ??= []).push({ track: t.id, since: t.start, end: t.end });
       const p = pick[t.label];
       if (p && (t.start < p.start || (t.start === p.start && t.score <= p.score))) continue;
       pick[t.label] = { start: t.start, score: t.score };
@@ -98,6 +100,7 @@ export function detectorSource(o: {
       reviewed: reviewed.has(g.id),
       objects: labels,
       alertBy,
+      alertTracks: Object.fromEntries(Object.entries(alertTracks).map(([l, ts]) => [l, ts.sort((a, b) => a.since - b.since)])),
       zones: zs,
       title: titleFor(labels, key.zones.length ? key.zones : zs, names),
       eventIds: g.tracks.map((t) => t.id),

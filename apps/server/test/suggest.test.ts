@@ -93,6 +93,26 @@ describe("ignore-area suggestions", () => {
     expect(await w.s.tick()).toEqual([]);
   });
 
+  it("a decoration tracked several times in one visit counts once (PR 88: every uncovered person track gets its own check)", async () => {
+    // 4 visits; in each, the moment's verdict is about a car and the skeleton was tracked 3 times, each hushed by its own check
+    const store = new VerdictStore(null);
+    const tracks: Track[] = [];
+    for (let v = 0; v < 4; v++) {
+      const at = NOW - 3600 + v * 600;
+      store.set(`m${v}`, { ...verdict(`c${v}`, "verified"), checked: "car", actual: "car" }, `track:c${v}`);
+      for (let k = 0; k < 3; k++) {
+        const t = track(`s${v}_${k}`, SKELETON, at + k * 8);
+        tracks.push(t);
+        store.set(`track:${t.id}`, { ...verdict(t.id, "hushed"), extra: true });
+      }
+    }
+    expect(await setup(tracks, [], [], store).s.tick()).toEqual([]); // 4 visits, under 5 (12 tracks before)
+    // a fifth visit makes 5
+    const t = track("s4_0", SKELETON, NOW - 600);
+    store.set(`track:${t.id}`, { ...verdict(t.id, "hushed"), extra: true });
+    expect((await setup([...tracks, t], [], [], store).s.tick()).map((m) => m.count)).toEqual([5]);
+  });
+
   it("a real dog Claude hushed as a person is no false detection: never counted, and it holds the spot back", async () => {
     // the verifier marks these otherKind (is_real true, actual dog for a person)
     const dog = (t: Track) => ({ ...verdict(t.id, "hushed"), actual: "dog", otherKind: true as const });
