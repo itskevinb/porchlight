@@ -202,6 +202,11 @@ export function createApp(parts: AppParts) {
     else if (who.length) m = { ...m, who };
     // Marked incorrect by an admin, or a look-alike of one (feedback.ts): hushed whatever Claude said
     const hush = feedback?.hushOf(m.id);
+    // passing by or at the door says nothing about a thing that isn't a person (rule 6: no flag on a fake)
+    if (m.approach && (hush || v?.status === "hushed")) {
+      m = { ...m };
+      delete m.approach;
+    }
     if (hush) return { ...m, verdict: { status: "hushed", actual: hush.why === "marked" ? "marked_incorrect" : "looks_like_marked", description: v && v.status !== "failed" ? v.description : "" } };
     if (!v || v.status === "failed") return m;
     return { ...m, verdict: { status: v.status, actual: v.actual, description: v.description } };

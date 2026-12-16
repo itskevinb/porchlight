@@ -4,9 +4,9 @@ import unittest
 
 import numpy as np
 
-from detect_core import (Detection, MotionGate, Tracker, black_out, decode, iou, keep_sensitive, line_side, lines_of,
+from detect_core import (PATH_POINTS, PATH_RECORDS, Detection, MotionGate, Tracker, TrackPath, black_out, decode, iou, keep_sensitive, line_side, lines_of,
                          mask_grid, masked_fraction, nms, privacy_pixels, sensitive_thresholds, update_crossings, update_dwell,
-                         zone_bar, zones_for)
+                         wants_path, zone_bar, zones_for)
 
 
 def logits_for(entries, queries=300, classes=91):
@@ -509,6 +509,117 @@ class LineCostTest(unittest.TestCase):
         per_frame_us = (time.perf_counter() - t0) / n * 1e6
         print(f"\nline crossing check: {per_frame_us:.1f} us per frame (8 tracks x 4 lines)")
         self.assertLess(per_frame_us, 1000)
+
+
+class TrackPathTest(unittest.TestCase):
+    """The approach check's measurements: short, bounded, and only where the app uses them."""
+
+    @staticmethod
+    def box(h, x=0.5, y=0.6):
+        return (x - 0.05, y - h, x + 0.05, y)
+
+    def test_a_long_track_keeps_few_points_from_first_to_latest(self):
+        p = TrackPath()
+        written = 0
+        for i in range(3 * 3600):  # an hour at 3 detections a second, swaying by a third
+            p.add(self.box(0.2 + 0.07 * (i % 2)), 1000 + i / 3)
+            if i == 2 or p.due():
+                p.tell()
+                written += 1
+        out = p.out()
+        self.assertLessEqual(len(out), PATH_POINTS + 8)  # and the first three, the latest three and the peak's two
+        self.assertEqual(out[0], [0, 0.5, 0.6, 0.2])
+        self.assertAlmostEqual(out[-1][0], 3600, delta=1)
+        self.assertEqual([x[0] for x in out], sorted(x[0] for x in out))
+        self.assertLessEqual(written, PATH_RECORDS + 85)  # 19.5 x ln(60 min / 1 min), and a few quarters of age
+
+    def test_a_short_peak_is_kept_whatever_is_thinned(self):
+        """3 s at the door in a two-minute track: two detections in a row of it stay, at every timing (the app's
+        approach.test.ts reads the same paths)."""
+        for k in range(200):
+            p, t, at = TrackPath(), 0.0, 20 + k * 0.4
+            while t < 120:
+                p.add(self.box(0.5 if at <= t < at + 3 else 0.12), 1000 + t)
+                t += 0.33 + 0.01 * (k % 7)
+            hs = [x[3] for x in p.out()]
+            self.assertTrue(any(a == b == 0.5 for a, b in zip(hs, hs[1:])), (k, hs))
+
+    def test_pacing_in_the_street_never_uses_up_the_records_of_a_walk_to_the_door(self):
+        """PR 89 second review: after 60 records nothing was written until the track ended, not even a visit."""
+        for k in range(40):
+            p, pace, last = TrackPath(), 150 + 6 * k, None
+            for i in range(3 * (pace + 40)):
+                t = i / 3
+                p.add(self.box(0.55 if t >= pace else 0.1 if i // 4 % 2 else 0.14), t)
+                if i == 2 or p.due():
+                    p.tell()
+                    last = (t, p.held())
+                if t >= pace + 3:
+                    self.assertEqual(last[1], 0.55, (k, t))
+
+    def test_the_records_stay_bounded_for_one_who_never_stops_swinging(self):
+        p, written = TrackPath(), {}
+        for i in range(3 * 86400):
+            h = 0.02 * 1.26 ** min(17, i // 30000) if i % 12 < 3 else 0.015  # and a new peak now and then
+            p.add(self.box(h), i / 3)
+            if i == 2 or p.due():
+                p.tell()
+            if i in (3 * 7200, 3 * 86400 - 1):
+                written[i] = p.records
+        self.assertGreater(p.records, PATH_RECORDS)
+        self.assertLessEqual(written[3 * 7200], 160)
+        self.assertLessEqual(p.records, 225)
+
+    def test_one_bad_box_is_not_a_peak(self):
+        p = TrackPath()
+        for i in range(300):
+            p.add(self.box(0.5 if i == 151 else 0.12), i / 3)
+        self.assertEqual(p.held(), 0.12)
+
+    def test_a_new_peak_is_news_even_once_they_are_small_again(self):
+        p = TrackPath()
+        for i in range(60):
+            p.add(self.box(0.12), i)
+        p.tell()
+        for at, h in ((59.3, 0.5), (59.6, 0.5), (59.9, 0.12)):
+            p.add(self.box(h), at)
+            self.assertFalse(p.due())
+        p.add(self.box(0.12), 60.2)
+        self.assertTrue(p.due())
+
+    def test_news_is_a_change_of_size_or_a_quarter_more_time(self):
+        p = TrackPath()
+        p.add(self.box(0.2), 0)
+        self.assertFalse(p.due())  # nothing written yet: the start record comes first
+        p.add(self.box(0.2), 10)
+        p.tell()
+        p.add(self.box(0.4), 10.4)
+        self.assertFalse(p.due())  # at most one a second
+        p.add(self.box(0.26), 11)
+        self.assertTrue(p.due())
+        p.tell()
+        p.add(self.box(0.22), 12)
+        self.assertFalse(p.due())
+        p.add(self.box(0.22), 13.8)
+        self.assertTrue(p.due())
+
+    def test_the_tracker_follows_a_person_and_a_new_event_starts_a_new_path(self):
+        tr = Tracker(still_after=5)
+        for i in range(30):
+            tr.update([Detection("person", 0.9, self.box(0.3))], 100 + i / 2)
+        t = tr.tracks[0]
+        self.assertTrue(t.stationary)
+        self.assertEqual(t.path.out()[0], [0, 0.5, 0.6, 0.3])
+        tr.update([Detection("person", 0.9, self.box(0.3, x=0.55))], 116)
+        self.assertEqual(t.path.out(), [[0, 0.55, 0.6, 0.3]])
+
+    def test_on_only_with_an_alert_zone_for_people_that_has_a_min_size(self):
+        z = {"id": "porch", "kind": "zone", "points": [[0, 0], [1, 0], [1, 1]], "labels": ["person"], "alert": True, "minSize": 0.3}
+        self.assertTrue(wants_path([z]))
+        self.assertTrue(wants_path([{**z, "labels": []}]))
+        for off in ({"minSize": 0}, {"minSize": None}, {"alert": False}, {"labels": ["car"]}, {"kind": "mask"}):
+            self.assertFalse(wants_path([{**z, **off}]), off)
+        self.assertFalse(wants_path([]))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { CameraConfig, Config } from "./config.js";
+import { approachOf, approachOfAll, hasLeft, houseSize, type Approach } from "./approach.js";
 import { clipPath } from "./clips.js";
 import { EventLog, type TrackLog } from "./eventlog.js";
 import { group, isAlert, keyTrack, type AlertRule, type Track, type TrackGroup } from "./grouping.js";
@@ -18,6 +19,8 @@ export interface VerifyInput {
   score: number | null;
   frame: Buffer; // whole frame, box drawn
   closeup: Buffer;
+  /** A person on a camera with the approach check: the measurement, and how tall they are in `frame`. */
+  approach?: Approach & { pictured: number };
 }
 
 export interface MomentSource {
@@ -40,6 +43,8 @@ export function detectorSource(o: {
   reviewed: ReviewedStore;
   log?: TrackLog;
   now?: () => number;
+  /** Did Claude say this track isn't real (its own verdict)? Such a track never gives a moment its approach label. */
+  hushedTrack?: (track: string) => boolean;
 }): MomentSource {
   const { config, zones, reviewed } = o;
   const log = o.log ?? new EventLog(config.detectDir);
@@ -90,6 +95,7 @@ export function detectorSource(o: {
       const ends = g.tracks.filter((t) => t.label === label && t.id !== a.track && t.start <= a.since).map((t) => t.end ?? a.since);
       a.after = Math.max(0, a.since - (ends.length ? Math.max(...ends) : g.start));
     }
+    const approach = approachOfAll(g.tracks.filter((t) => !o.hushedTrack?.(t.id)), houseSize(zones.get(cam.id)));
     return {
       id: g.id,
       cameraId: cam.id,
@@ -107,6 +113,7 @@ export function detectorSource(o: {
       key: key.id,
       keyStart: key.start,
       ...(crossed.length ? { crossed } : {}),
+      ...(approach ? { approach: { label: approach.label, ...(hasLeft(approach) ? { left: true as const } : {}) } } : {}),
     };
   }
 
@@ -206,7 +213,11 @@ export function detectorSource(o: {
       if (!frame || !crop || !m.key) return null;
       const t = log.tracks(m.start - 1, m.end ?? now()).find((x) => x.id === m.key);
       if (!t) return null;
-      return { key: t.id, label: t.label, score: t.score, frame: readFileSync(frame), closeup: readFileSync(crop) };
+      const approach = approachOf(t, houseSize(zones.get(t.camera)));
+      return {
+        key: t.id, label: t.label, score: t.score, frame: readFileSync(frame), closeup: readFileSync(crop),
+        ...(approach ? { approach: { ...approach, pictured: t.box[3] - t.box[1] } } : {}),
+      };
     },
   };
 }

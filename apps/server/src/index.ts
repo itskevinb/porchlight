@@ -117,7 +117,7 @@ const eraseNow = process.env.PORCHLIGHT_APPLY === "inline";
 if (eraseNow) eraseQueued(config.stateDir, eraseRoots); // anything left from before a restart
 eraseBacklog(config.stateDir);
 setInterval(() => eraseBacklog(config.stateDir), 60_000).unref(); // for PorchlightEraseStuck / PorchlightEraseRefused
-const source = detectorSource({ config, zones, log: eventLog, reviewed: new ReviewedStore(path.join(config.stateDir, "reviewed.json")) });
+const source = detectorSource({ config, zones, log: eventLog, hushedTrack: (t) => verdicts.get(trackVerdictId(t))?.status === "hushed", reviewed: new ReviewedStore(path.join(config.stateDir, "reviewed.json")) });
 
 /**
  * Container installs: apply a camera change in-process. go2rtc reloads through its own restart endpoint (it re-execs

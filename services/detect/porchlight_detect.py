@@ -9,6 +9,9 @@ Per camera (cameras with `detect` in /etc/porchlight/porchlight.json):
 Events (JSON lines, one file per UTC day) and snapshots live under $STATE_DIRECTORY (/var/lib/porchlight-detect):
   events/YYYY-MM-DD.jsonl   {"type": "start"|"end", "id", "camera", "label", "start", "end", "score", "box", ...}
   (plus "zones" records while a track is open; "crossed": [line ids] once it crossed a line the way it counts)
+  {"type": "path", "id", ..., "at", "path": [[seconds, feet x, feet y, height], ...], "held": height} while a person is
+  followed on a camera with the approach check (detect_core wants_path; "held": the greatest height two detections in a
+  row had, 0 before the second); their start and end records carry both too
   snapshots/YYYY-MM-DD/<id>.jpg (frame with the box drawn), <id>-crop.jpg and <id>-thumb.jpg, written when the
   event starts (so the verifier and phone alerts don't wait for it to end) and rewritten with the best frame at the end.
   Privacy areas (zone kind "privacy") are black in the frames the model sees, so in every one of these pictures.
@@ -35,7 +38,7 @@ import numpy as np
 import openvino as ov
 
 from detect_core import (DEFAULT_THRESHOLDS, MotionGate, Tracker, black_out, decode, keep_sensitive, lines_of, mask_grid,
-                         masked_fraction, privacy_pixels, sensitive_thresholds, update_crossings, update_dwell, zones_for)
+                         masked_fraction, privacy_pixels, sensitive_thresholds, update_crossings, update_dwell, wants_path, zones_for)
 
 CONFIG = os.environ.get("PORCHLIGHT_CONFIG", "/etc/porchlight/porchlight.json")
 STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/porchlight-detect"))
@@ -175,6 +178,12 @@ class Writer:
                     if r.get("crossed"):
                         o["crossed"] = sorted(set(o.get("crossed") or []) | set(r["crossed"]))
                     o["seen"] = max(o["seen"], r.get("at", 0))
+                elif kind == "path" and rid in open_recs:
+                    o = open_recs[rid]
+                    o["path"] = r.get("path") or o.get("path", [])
+                    if "held" in r:
+                        o["held"] = r["held"]
+                    o["seen"] = max(o["seen"], r.get("at", 0))
                 elif kind == "end":
                     open_recs.pop(rid, None)
             for rid, o in open_recs.items():
@@ -206,6 +215,11 @@ class Writer:
 def crossed(t) -> dict:
     """The lines a track crossed, for its records: left out when none (records stay as they were without lines)."""
     return {"crossed": sorted(t.crossed)} if t.crossed else {}
+
+
+def path_of(t, zones: list[dict]) -> dict:
+    """A person's path so far, for its records: left out on cameras without the approach check, and for other labels."""
+    return {"path": t.path.tell(), "held": t.path.held()} if t.label == "person" and wants_path(zones) else {}
 
 
 class Zones:
@@ -462,6 +476,10 @@ class Camera(threading.Thread):
                     self.writer.event({"type": "zones", "id": t.id, "camera": self.id, "label": t.label, "start": round(t.first, 3),
                                        "at": round(now, 3), "zones": sorted(t.zones), "current": sorted(t.current),
                                        "dwelled": sorted(t.dwelled), **crossed(t)})
+            for t in self.tracker.tracks:  # how someone on their way has moved since it was last written
+                if t.event_open and t.last == now and t.path.due() and (p := path_of(t, zones)):
+                    self.writer.event({"type": "path", "id": t.id, "camera": self.id, "label": t.label,
+                                       "start": round(t.first, 3), "at": round(now, 3), **p})
             live = {t.id for t in self.tracker.tracks}
             for tid in [k for k in self.best if k not in live]:
                 del self.best[tid]
@@ -509,7 +527,8 @@ class Camera(threading.Thread):
         t = ev.track
         rec = {"type": ev.kind, "id": t.id, "camera": self.id, "label": t.label, "start": round(t.first, 3),
                "score": round(t.best_score, 3), "box": [round(v, 4) for v in t.best_box], "zones": sorted(t.zones),
-               "current": sorted(t.current), "dwelled": sorted(t.dwelled), **crossed(t)}
+               "current": sorted(t.current), "dwelled": sorted(t.dwelled), **crossed(t),
+               **path_of(t, self.zones.for_camera(self.id))}
         frame = self.best.get(t.id)
         if frame is not None:
             rec["snapshot"] = self.writer.snapshot(t.id, t.first, frame, t.best_box)

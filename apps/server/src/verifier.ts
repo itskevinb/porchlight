@@ -133,7 +133,7 @@ export function createVerifier(o: VerifierOptions) {
     try {
       input = await o.source.verifyInput(m);
       if (!input) throw new Error("no snapshot for this moment");
-      const res = await describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup });
+      const res = await describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup, ...(input.approach ? { approach: input.approach } : {}) });
       const status = statusOf(input.label, res);
       const checks = (recheck ? (prior.checks ?? 1) : 0) + 1;
       const verdict: Verdict = { status, checked: input.label, actual: res.actual, description: res.description.trim(), model: describer.model, at: now(), attempts, track: input.key, checks, ...otherKindOf(input.label, res) };
@@ -231,7 +231,7 @@ export function createVerifier(o: VerifierOptions) {
     try {
       const input = await o.source.verifyInput({ ...m, key: track });
       if (!input || input.label !== "person") throw new Error("no snapshot for this person");
-      const res = await describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup });
+      const res = await describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup, ...(input.approach ? { approach: input.approach } : {}) });
       const status = statusOf(input.label, res);
       keep(vid, { status, checked: "person", actual: res.actual, description: res.description.trim(), model: describer.model, at: now(), attempts, track, extra: true, ...otherKindOf(input.label, res) });
       metrics.verifierChecks.inc({ result: status });

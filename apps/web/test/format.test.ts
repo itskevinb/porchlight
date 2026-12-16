@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { Moment } from "../src/api";
-import { clock, clockSec, clockTick, badgeFor, chipHref, countOf, dayLabel, duration, groupLabel, groupMoments, hushNote, isHushed, isKind, markKind, offsiteNote, packageNote, timeline } from "../src/format";
+import { approachNote, clock, clockSec, clockTick, badgeFor, chipHref, countOf, dayLabel, duration, groupLabel, groupMoments, hushNote, isHushed, isKind, markKind, offsiteNote, packageNote, timeline } from "../src/format";
+
+describe("approachNote", () => {
+  const m = (approach?: Moment["approach"]) => approachNote({ approach } as Moment);
+  it("says in plain words where the person was going, and nothing when it can't tell", () => {
+    expect(m({ label: "passing" })).toBe("Passing by on the street");
+    expect(m({ label: "coming" })).toBe("Coming to the house");
+    expect(m({ label: "at_door" })).toBe("At the door");
+    expect(m({ label: "at_door", left: true })).toBe("At the door, then walked away");
+    expect(m({ label: "unknown" })).toBeNull();
+    expect(m()).toBeNull();
+  });
+});
 
 describe("packageNote", () => {
   const at15 = (h: number, m = 0) => new Date(2026, 9, 15, h, m).getTime() / 1000;

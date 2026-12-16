@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod/v4";
+import { approachFacts, type Approach } from "./approach.js";
 
 // Second-stage check for one detection: is the detected thing really there, what is it, and one sentence on what
 // happened. The prompt is the "generic" variant from phase 0 (eval/bench/claude_verify.py): naming look-alikes
@@ -20,6 +21,7 @@ export interface DescribeInput {
   cameraNote: string;
   frame: Buffer; // whole frame with the detection boxed (JPEG)
   closeup: Buffer; // crop around the detection (JPEG)
+  approach?: Approach & { pictured: number }; // a person's size over time (approach.ts), on cameras that measure it
 }
 
 export interface Describer {
@@ -45,6 +47,7 @@ export function prompt(input: Omit<DescribeInput, "frame" | "closeup">): string 
     `Is there really a ${what} in the outlined area? Set is_real to true only if a real, live one is actually there`,
     `(photos, reflections, statues, decorations and look-alike objects don't count; a parked car does count as a car).`,
     `Set actual to the main thing really in the outlined area (a person carrying a parcel is a person).`,
+    ...(input.approach ? [approachFacts(input.approach, input.approach.pictured)] : []),
     `Set description to one plain sentence (at most 25 words) saying what happens in the frame, for a person`,
     `scrolling their camera history. Describe what you see; don't guess identities or intentions.`,
   ].join(" ");

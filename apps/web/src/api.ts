@@ -54,6 +54,8 @@ export interface Moment {
   who?: string[];
   /** Someone stayed in view this long (cameras with loitering alerts on): seconds. */
   loiter?: { seconds: number };
+  /** Passing by on the street, coming to the house or at the door, by size in the picture (server approach.ts). `left`: then walked off. */
+  approach?: { label: "passing" | "coming" | "at_door" | "unknown"; left?: true };
   /** Off-site copy of the clip: parts uploaded, the last upload, until when the bucket keeps them. */
   offsite?: { parts: number; at: number; until: number; done: boolean; failing: boolean };
   /** Starred by someone in the house (stars.ts). */

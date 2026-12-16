@@ -9,6 +9,9 @@ export interface Track {
   end: number | null; // null while open
   score: number;
   box: [number, number, number, number];
+  startBox?: [number, number, number, number]; // the box in its start record (`box` is the best frame's)
+  path?: [number, number, number, number][]; // a person's [seconds, feet x, feet y, height] over time (approach.ts)
+  held?: number; // with a path: the greatest height it had for two detections in a row (services/detect TrackPath.held)
   zones: string[]; // every zone it has been in
   current?: string[]; // zones it is in now (while open)
   dwelled?: string[]; // zones it stayed in for the zone's dwellSeconds

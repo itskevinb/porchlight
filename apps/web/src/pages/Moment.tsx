@@ -4,7 +4,7 @@ import { useAuth } from "../auth";
 import { FaceSheet } from "../components/FaceSheet";
 import { ShareLinkSheet } from "../components/ShareLink";
 import { useSharesOn } from "../shares";
-import { clipKey, clockSec, countOf, dayLabel, duration, hushNote, offsiteNote, packageNote } from "../format";
+import { approachNote, clipKey, clockSec, countOf, dayLabel, duration, hushNote, offsiteNote, packageNote } from "../format";
 import { Icon, PlayPause } from "../components/Icon";
 import { BackButton } from "../components/Nav";
 import { moveTo, stepFrames, useFrameRate } from "../components/RecordingPlayer";
@@ -374,6 +374,7 @@ export function MomentPage({ id }: { id: string }) {
           </p>
         ))}
         <div className="chips">
+          {approachNote(m) && <span className="chip">{approachNote(m)}</span>}
           {m.unusual && <span className="chip chip-unusual">unusual: {m.unusual.why}</span>}
           {m.who?.map((n) => (
             <span key={n} className="chip">

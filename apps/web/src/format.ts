@@ -130,6 +130,20 @@ export function hushNote(m: Moment): string {
   return what ? `Hushed: looks like ${what}` : "Hushed: probably a false alarm";
 }
 
+/** Where the person was going (server approach.ts), in plain words; nothing while it can't tell. */
+export function approachNote(m: Moment): string | null {
+  switch (m.approach?.label) {
+    case "passing":
+      return "Passing by on the street";
+    case "coming":
+      return "Coming to the house";
+    case "at_door":
+      return m.approach.left ? "At the door, then walked away" : "At the door";
+    default:
+      return null;
+  }
+}
+
 /**
  * What became of a package (server packages.ts). On the visit that took it: how long it had been there. On the one
  * that left it: picked up when, still there at the evening check, or not seen picked up yet (most are taken in

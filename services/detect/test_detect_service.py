@@ -295,6 +295,47 @@ class LineCrossingTest(unittest.TestCase):
         self.assertFalse(any("crossed" in r for r in self.run_walk([])))  # records stay as they were without lines
 
 
+class PathRecordTest(unittest.TestCase):
+    """The approach check: a person's path in the start, "path" and end records, on a camera whose zone asks for it."""
+
+    ZONE = {"id": "porch", "kind": "zone", "name": "Porch", "points": [[0, 0.9], [1, 0.9], [1, 1]], "labels": ["person"],
+            "alert": True, "minSize": 0.5}
+
+    def test_the_path_goes_out_as_the_person_walks(self):
+        recs = LineCrossingTest.run_walk(self, [self.ZONE])
+        start = next(r for r in recs if r["type"] == "start")
+        self.assertEqual(len(start["path"]), 3)  # confirmed on the third detection
+        mid = [r for r in recs if r["type"] == "path"]
+        self.assertTrue(mid)
+        for r in mid:
+            self.assertEqual((r["id"], r["start"], r["path"][0]), (start["id"], start["start"], start["path"][0]))
+        end = next(r for r in recs if r["type"] == "end")
+        self.assertGreaterEqual(len(end["path"]), len(mid[-1]["path"]))
+        self.assertGreater(end["path"][-1][2], start["path"][-1][2])  # feet moved down the picture
+        for r in (start, *mid, end):  # the height two detections in a row had goes with every path
+            self.assertGreater(r["held"], 0)
+            self.assertLessEqual(r["held"], max(x[3] for x in r["path"]))
+
+    def test_nothing_new_is_written_without_the_zone(self):
+        for zones in ([], [{**self.ZONE, "minSize": 0}], [{**self.ZONE, "labels": ["car"]}]):
+            recs = LineCrossingTest.run_walk(self, zones)
+            self.assertTrue(recs)
+            self.assertFalse(any("path" in r or "held" in r or r["type"] == "path" for r in recs))
+
+    def test_an_orphan_keeps_its_path(self):
+        root = Path(tempfile.mkdtemp())
+        w = pd.Writer(root)
+        t = pd.time.time() - 60
+        w.event({"type": "start", "id": "a", "camera": "c", "label": "person", "start": t, "score": 0.9, "box": [0, 0, 1, 1], "path": [[0, 0.5, 0.6, 0.1]]})
+        w.event({"type": "path", "id": "a", "camera": "c", "label": "person", "start": t, "at": t + 5, "path": [[0, 0.5, 0.6, 0.1], [5, 0.5, 0.7, 0.3]], "held": 0.2})
+        self.assertEqual(w.close_orphans(), ["a"])
+        recs = [json.loads(x) for f in (root / "events").glob("*.jsonl") for x in f.read_text().splitlines()]
+        end = next(r for r in recs if r["type"] == "end")
+        self.assertEqual(end["path"][-1], [5, 0.5, 0.7, 0.3])
+        self.assertEqual(end["held"], 0.2)
+        self.assertAlmostEqual(end["end"], t + 5, places=2)
+
+
 class OrphanTest(unittest.TestCase):
     """CORE-1: a detector killed without close_open (OOM, SIGKILL, segfault) leaves starts with no end; the next run
     ends them at their last sighting, so the app doesn't fold every later track into that old moment."""

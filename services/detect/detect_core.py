@@ -216,6 +216,90 @@ def update_crossings(state: dict, box, label: str, lines: list[dict]) -> set:
     return out
 
 
+# How a person came and went (2026-12): the app tells someone passing on the street from someone coming to the house by
+# how tall they are in the picture and whether they grow (apps/server/src/approach.ts). The detector only keeps the
+# measurements: a short path per person track, never a decision.
+PATH_POINTS = 12  # points spread over a track: when full, every other one goes and the spacing doubles
+PATH_EVERY_S = 0.3  # spacing at first (every detection at 3 a second)
+PATH_RECORDS = 60  # "path" records an open track writes freely (one a second at most); after that see TrackPath.due
+
+
+def wants_path(zones: list[dict]) -> bool:
+    """Does this camera have the approach check? An alert zone for people with a minSize says how tall a person at the
+    house is (approach.ts `houseSize` reads the same zone). Without one nothing new is written."""
+    return any(z.get("kind", "zone") == "zone" and z.get("alert") and float(z.get("minSize") or 0) > 0
+               and (not z.get("labels") or "person" in z["labels"]) for z in zones)
+
+
+class TrackPath:
+    """Where a track's feet were and how tall its box was, over time. Points are [seconds since the first, feet x, feet
+    y, height]. Kept whatever is thinned: the first ENDS detections, the latest ENDS, and the peak: the two detections
+    in a row that were tallest (two, so one bad box is never it), looked for in every detection and not only in the
+    spread points, or a few seconds at the door of a long track would be lost (PR 89 review). Between them at most
+    PATH_POINTS points spread over the whole track."""
+
+    ENDS = 3
+
+    def __init__(self):
+        self.t0: float | None = None
+        self.n = 0  # detections so far; each kept point is stored with its number, which orders and dedupes them
+        self.ends: list[tuple[int, list[float]]] = []
+        self.spread: list[tuple[int, list[float]]] = []
+        self.peak: list[tuple[int, list[float]]] = []
+        self.recent: list[tuple[int, list[float]]] = []
+        self.every = PATH_EVERY_S
+        self.told: tuple[float, float, float] | None = None  # time, height and peak in the last record written
+        self.records = 0
+
+    def add(self, box, now: float):
+        if self.t0 is None:
+            self.t0 = now
+        self.n += 1
+        p = (self.n, [round(now - self.t0, 1), round((box[0] + box[2]) / 2, 3), round(box[3], 3), round(box[3] - box[1], 3)])
+        if self.recent and min(self.recent[-1][1][3], p[1][3]) > self.held():
+            self.peak = [self.recent[-1], p]
+        self.recent = [*self.recent, p][-self.ENDS:]
+        if len(self.ends) < self.ENDS:
+            self.ends.append(p)
+        if not self.spread or p[1][0] - self.spread[-1][1][0] >= self.every - 0.05:
+            self.spread.append(p)
+            if len(self.spread) > PATH_POINTS:
+                self.spread = self.spread[::2]
+                self.every *= 2
+
+    def held(self) -> float:
+        """The greatest height it had for two detections in a row (0 before the second)."""
+        return min(p[1][3] for p in self.peak) if self.peak else 0.0
+
+    def out(self) -> list[list[float]]:
+        """The path as it goes in a record."""
+        return [p for _, p in sorted({n: p for n, p in (*self.ends, *self.spread, *self.peak, *self.recent)}.items())]
+
+    def tell(self) -> list[list[float]]:
+        """out(), noted as written."""
+        t, _, _, h = self.recent[-1][1]
+        self.told = (t, h, self.held())
+        self.records += 1
+        return self.out()
+
+    def due(self) -> bool:
+        """Is there news for an open track? After a second when its height or its peak changed by a quarter, else each
+        time the track has got a quarter older, so a long visit writes ever fewer records. From PATH_RECORDS on a change
+        of height waits for a twentieth of the track's age (someone pacing in the street must not use up the records of
+        their own walk to the door), a higher peak still goes at once. So each further record needs the track 1/19 older
+        or the peak a quarter higher: for one that swings all the time about 150 in 2 hours and 200 in a day (some 80 and
+        110 KB of log), and a few more for peaks (none can pass the picture's height)."""
+        if self.told is None:
+            return False
+        t, h, peak = self.told
+        since = self.recent[-1][1][0] - t
+        if since < 1:
+            return False
+        a, b = sorted((h, self.recent[-1][1][3]))
+        swung = b >= 1.25 * a and (self.records < PATH_RECORDS or since >= (t + since) / 20)
+        return swung or self.held() >= 1.25 * peak > 0 or since >= 0.25 * t
+
+
 def mask_grid(zones: list[dict], w: int = 160, h: int = 90) -> np.ndarray | None:
     """Ignore areas (zones with kind "mask": swaying decorations, the camera's clock; and "privacy" areas) as a w×h
     boolean grid, True = ignored. None when the camera has none."""
@@ -329,6 +413,7 @@ class Track:
     dwelled: set = field(default_factory=set)  # zones it has stayed in long enough (alert zones with dwellSeconds)
     crossed: set = field(default_factory=set)  # lines it crossed the way they count
     sides: dict = field(default_factory=dict)  # line id -> (feet, side) where it last stood clearly off the line
+    path: TrackPath = field(default_factory=TrackPath)  # where it stood and how tall it was, over this event
 
     @property
     def centre(self) -> tuple[float, float]:
@@ -402,6 +487,7 @@ class Tracker:
             t = Track(d.label, d.box, first=now, last=now, best_score=d.score, best_box=d.box, best_at=now)
             t.anchor = t.centre
             t.still_since = now
+            t.path.add(d.box, now)
             ghost = self._ghost(d, now)
             if ghost is not None:
                 # a parked car (or a poster) that was lost for a while and found again in the same spot: still parked,
@@ -432,6 +518,7 @@ class Tracker:
     def _assign(self, t: Track, d: Detection, now: float) -> list[TrackEvent]:
         t.box, t.last, t.hits = d.box, now, t.hits + 1
         events = self._movement(t, now)  # first: a drive-off starts a new event, whose best frame this one can be
+        t.path.add(d.box, now)
         if d.score > t.best_score:
             t.best_score, t.best_box, t.best_at = d.score, d.box, now
         if t.confirmed_at is None and t.hits >= self.confirm_hits:
@@ -451,6 +538,7 @@ class Tracker:
                 t.first, t.hits, t.best_score = now, 1, 0.0
                 t.confirmed_at = None
                 t.id = uuid.uuid4().hex[:12]
+                t.path = TrackPath()  # the path is this event's, not the parked spot's
                 t.crossed = set()  # a crossing belongs to the event it happened in; the parked spot is kept (sides)
                 # so do its zones and dwell: the new event earns them again (the zone loop re-tags it this frame, and
                 # an alert zone's dwellSeconds counts from now), or a car pulling out of the driveway was an alert as

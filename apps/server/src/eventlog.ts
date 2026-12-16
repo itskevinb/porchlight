@@ -6,7 +6,7 @@ import type { Track } from "./grouping.js";
 // new bytes, so polling every few seconds stays cheap. "start" and "end" records for one id merge into a Track.
 
 interface Rec {
-  type: "start" | "end" | "zones" | "heard";
+  type: "start" | "end" | "zones" | "heard" | "path";
   id: string;
   camera: string;
   label: string;
@@ -18,6 +18,8 @@ interface Rec {
   current?: string[];
   dwelled?: string[];
   crossed?: string[];
+  path?: [number, number, number, number][]; // "path" records, and a person's start and end (services/detect TrackPath)
+  held?: number; // with a path: the greatest height two detections in a row had
   snapshot?: string;
   kind?: string;
   quiet?: number; // smoke / CO start: seconds of audio heard before it with none of its beeps (services/sound)
@@ -104,6 +106,16 @@ export class MergedLog implements TrackLog {
 
 const merge = (a: string[] | undefined, b: string[] | undefined) => [...new Set([...(a ?? []), ...(b ?? [])])].sort();
 
+const isPath = (p: unknown): p is NonNullable<Rec["path"]> =>
+  Array.isArray(p) && p.length > 0 && p.every((x) => Array.isArray(x) && x.length === 4 && x.every(Number.isFinite));
+
+/** The path that reaches further, with its own `held`: a detector rolled back to before paths ends an orphan with its
+ * start record's. */
+function longer(a: Pick<Track, "path" | "held"> | undefined, r: Rec): Pick<Track, "path" | "held"> {
+  if (!isPath(r.path) || (a?.path && a.path.at(-1)![0] > r.path.at(-1)![0])) return a?.path ? { path: a.path, ...(a.held != null ? { held: a.held } : {}) } : {};
+  return { path: r.path, ...(Number.isFinite(r.held) ? { held: r.held } : {}) };
+}
+
 function apply(tracks: Map<string, Track>, line: string, snapDir: string) {
   let r: Rec;
   try {
@@ -125,6 +137,10 @@ function apply(tracks: Map<string, Track>, line: string, snapDir: string) {
     }
     return;
   }
+  if (r.type === "path") {
+    if (prev) Object.assign(prev, longer(prev, r));
+    return;
+  }
   if (r.type === "heard") {
     // An open smoke / CO alarm still heard (services/sound, every 30 s at most): alarms.ts's "still sounding" needs one
     // newer than its first push, since a slowed CO alarm's track stays open 144 s after its last group.
@@ -132,6 +148,7 @@ function apply(tracks: Map<string, Track>, line: string, snapDir: string) {
     return;
   }
   if (r.type !== "start" && r.type !== "end") return; // a record this app doesn't know: never a track of its own
+  const startBox = r.type === "start" ? r.box : prev?.startBox;
   tracks.set(r.id, {
     id: r.id,
     camera: r.camera,
@@ -140,6 +157,8 @@ function apply(tracks: Map<string, Track>, line: string, snapDir: string) {
     end: r.type === "end" ? (r.end ?? r.start) : (prev?.end ?? null),
     score: r.score,
     box: r.box,
+    ...(startBox ? { startBox } : {}),
+    ...longer(prev, r),
     zones: r.zones ?? prev?.zones ?? [],
     current: r.type === "end" ? [] : (r.current ?? prev?.current ?? r.zones ?? []),
     dwelled: r.dwelled ?? prev?.dwelled ?? [],

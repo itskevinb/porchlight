@@ -48,6 +48,12 @@ export interface Moment {
   car?: { known: string | null; score: number };
   /** Someone stayed in view this long (loiter.ts). */
   loiter?: { seconds: number };
+  /**
+   * Passing by on the street, coming to the house or at the door (approach.ts): the person in it who got closest
+   * (`left`: they were at the house and then walked off).
+   * Absent on cameras without the check, without a person, and on hushed moments (app.ts).
+   */
+  approach?: { label: "passing" | "coming" | "at_door" | "unknown"; left?: true };
   /** Lines drawn in the zone editor that a track crossed the right way (zone kind "line"). */
   crossed?: string[];
   /** A package left here and what became of it (packages: deliveries.ts). */
