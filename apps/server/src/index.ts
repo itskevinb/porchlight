@@ -1,3 +1,4 @@
+import { SOL } from "./vision.js";
 import { readFileSync, rmSync, statfsSync } from "node:fs";
 import path from "node:path";
 import { claudeMaySee, loadConfig } from "./config.js";
@@ -193,6 +194,8 @@ function credential(name: string): string | null {
 // Claude: a server-side credential (reference install: systemd; Docker: the ANTHROPIC_API_KEY env var) or the key saved in the app.
 const serverKey = credential("ANTHROPIC_API_KEY");
 const key = serverKey ?? site.key();
+// Preserve the existing picture-check gates, including disabling checks by removing the Claude key.
+const solKey = config.visionPrimary === "sol" ? credential("OPENAI_API_KEY") : undefined;
 // History of what happened (history.ts): a SQLite file next to the other state, an index rebuilt from the files.
 const history = new History(path.join(config.stateDir, "history.db"));
 // Face recognition lives in the search service; only polled when a camera has it on.
@@ -241,7 +244,7 @@ function apnsSender() {
 const apns = pushStore && auth && config.notify ? apnsSender() : undefined;
 const push =
   pushStore && auth && config.notify
-    ? createPush({ store: pushStore, auth, cameras: config.cameras.map((c) => c.id), publicUrl: notifyUrl, timeZone: config.ask.timeZone, apns,
+    ? createPush({ phoneEnabled: config.api?.enabled, store: pushStore, auth, cameras: config.cameras.map((c) => c.id), publicUrl: notifyUrl, timeZone: config.ask.timeZone, apns,
         // a test push shows the newest finished moment (its clip is complete)
         latestMoment: async (seen) => {
           const m = (await source.list({ limit: 20, cameras: config.cameras.filter((c) => seen.has(c.id)) })).find((x) => x.end !== null);
@@ -344,7 +347,7 @@ const watcher =
           const u = auth.user(userId);
           return u ? camerasFor(u, config.cameras.map((c) => c.id)) : new Set<string>();
         },
-        matcher: claudeOn ? perCamera(config.claude, (model) => claudeMatcher(key!, model)) : undefined,
+        matcher: claudeOn ? perCamera(config.claude, (model) => claudeMatcher(key!, model, solKey)) : undefined,
         // paused while someone is home (pause.ts, alerts-only): no alert in your words for that camera either
         deliver: (userId, p, when) => (pause?.alertsPaused(p.camera) ? Promise.resolve(false) : push.sendTo(userId, p, when)),
         publicUrl: notifyUrl,
@@ -445,6 +448,9 @@ const presence =
       })
     : null;
 // API keys and /api/v1 (apikeys.ts, apiv1.ts): off unless api.enabled
+if (push && apns && config.api?.enabled) {
+  setInterval(() => void push.phone.nudge().catch(() => console.error("phone nudge failed")), 60_000).unref();
+}
 const apiKeys = config.api?.enabled ? new ApiKeyStore(path.join(config.stateDir, "api-keys.json")) : null;
 let homeAssistant: HomeAssistant | null = null;
 
@@ -516,6 +522,7 @@ const { app, canWatch, originOk, syncHistory, cameraOf, momentsBetween: appMomen
     storage: () => storageInfo(),
     isAdmin: admin,
     timeZone: config.ask.timeZone,
+    vision: claudeOn && config.cameras.some(claudeMaySee) ? (solKey ? "sol" : "claude") : "off",
     claude: serverKey ? "server" : key ? "app" : null,
   }),
   // Settings → Audit log (admins)
@@ -525,6 +532,7 @@ const { app, canWatch, originOk, syncHistory, cameraOf, momentsBetween: appMomen
     ? {
         "/api/setup/api-keys": apiKeyRoutes({
           store: apiKeys,
+          phone: push?.phone,
           isAdmin: admin,
           cameras: () => config.cameras.map((c) => ({ id: c.id, name: c.name })),
           status: () => ({ api: !!apiKeys, homeAssistant: homeAssistant?.status() ?? (config.mqtt ? { mode: "off", why: mqttOff } : null) }),
@@ -534,6 +542,7 @@ const { app, canWatch, originOk, syncHistory, cameraOf, momentsBetween: appMomen
   },
   v1: apiKeys && presence
     ? apiV1({
+        phone: push?.phone.read,
         store: apiKeys,
         presence,
         cameras: config.cameras,
@@ -640,13 +649,14 @@ if (key && describing.length && config.claude.maxPerHour > 0) {
   createVerifier({
     cameras: config.cameras,
     source,
-    describer: perCamera(config.claude, (model) => claudeDescriber(key, model, config.claude.thinking)),
+    describer: perCamera(config.claude, (model) => claudeDescriber(key, model, config.claude.thinking, solKey)),
     waitSeconds: config.claude.waitSeconds,
     store: verdicts,
     maxPerHour: config.claude.maxPerHour,
     onVerdict: notifier ? notifier.onVerdict : undefined,
   }).start();
-  console.log(`verifier on for ${modelsLine(config.cameras.filter((c) => c.describe), config.claude)} (max ${config.claude.maxPerHour}/h)`);
+  if (solKey === null) console.error("[vision] Sol credential missing, using Claude");
+  console.log(`verifier on ${solKey ? `with ${SOL}, fallback ` : ""}for ${modelsLine(config.cameras.filter((c) => c.describe), config.claude)} (max ${config.claude.maxPerHour}/h)`);
   const deliveryCams = config.cameras.filter((c) => c.deliveries && c.describe && c.record);
   if (deliveryCams.length) {
     createDeliveryChecker({
@@ -654,7 +664,7 @@ if (key && describing.length && config.claude.maxPerHour > 0) {
       source,
       verdicts,
       store: deliveries,
-      judge: perCamera(config.claude, (model) => claudeDeliveryJudge(key, model)),
+      judge: perCamera(config.claude, (model) => claudeDeliveryJudge(key, model, solKey)),
       frameAt: (cam, t) => frameAt(path.join(config.recordingsDir, cam.id), t),
       // package pictures never wait in front of a clip or a delivery check: only when nothing else is cutting
       stayFrameAt: (cam, t) => frameWhenIdle(path.join(config.recordingsDir, cam.id), t),

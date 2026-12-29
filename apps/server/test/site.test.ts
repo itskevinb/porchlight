@@ -7,13 +7,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { SiteStore, siteRoutes, validTimeZone } from "../src/site.js";
 
-async function serve(o: { admin?: boolean; claude?: "server" | "app" | null; check?: (k: string) => Promise<string | null> }) {
+async function serve(o: { vision?: "sol" | "claude" | "off"; admin?: boolean; claude?: "server" | "app" | null; check?: (k: string) => Promise<string | null> }) {
   const dir = mkdtempSync(path.join(tmpdir(), "porchlight-site-"));
   const store = new SiteStore(dir);
   let restarts = 0;
   const app = express();
   app.use(express.json());
-  app.use("/s", siteRoutes({ store, isAdmin: () => o.admin ?? true, timeZone: "UTC", claude: o.claude ?? null, check: o.check ?? (async () => null), restart: () => restarts++ }));
+  app.use("/s", siteRoutes({ store, vision: o.vision, isAdmin: () => o.admin ?? true, timeZone: "UTC", claude: o.claude ?? null, check: o.check ?? (async () => null), restart: () => restarts++ }));
   const server = await listenLocal(app);
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/s`;
   const put = (body: unknown) => fetch(base, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -21,6 +21,13 @@ async function serve(o: { admin?: boolean; claude?: "server" | "app" | null; che
 }
 
 describe("install settings", () => {
+  it.each(["sol", "claude", "off"] as const)("reports the active picture route %s without a credential", async (vision) => {
+    const s = await serve({ vision, claude: "server" });
+    const response = await (await fetch(s.base)).json();
+    expect(response).toEqual({ vision, claude: "server", timeZone: "UTC", boot: expect.any(String), storage: null });
+    s.close();
+  });
+
   it("knows real time zones", () => {
     expect(validTimeZone("America/New_York")).toBe(true);
     expect(validTimeZone("Mars/Olympus")).toBe(false);

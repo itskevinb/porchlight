@@ -71,7 +71,7 @@ describe("notifier", () => {
   it("errs toward telling the owner when Claude isn't sure", async () => {
     const { n } = setup();
     const p = await n.onVerdict(review(), porch, verdict({ status: "unsure" }));
-    expect(p?.message).toBe("Person (Claude wasn't sure)");
+    expect(p?.message).toBe("Person (uncertain)");
   });
 
   it("never sends hushed or failed checks, detections, unlisted labels, old moments or cameras without notify", async () => {

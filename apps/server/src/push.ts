@@ -4,8 +4,9 @@ import express, { type Request, type Response } from "express";
 import * as webpush from "web-push";
 import type { PushSubscription } from "web-push";
 import { z } from "zod";
-import { apnsRequest, tokenGone, type ApnsEnv, type ApnsSend, type AppNotice } from "./apns.js";
+import { apnsRequest, sendDevice, tokenGone, type ApnsEnv, type ApnsSend, type AppNotice } from "./apns.js";
 import { camerasFor, type Authed, type AuthStore } from "./auth.js";
+import { phoneCheckIns, type PhoneSettings } from "./phone.js";
 import { permanent, type NotifyPayload } from "./notifier.js";
 import { defaultRules, inQuietHours, MODES, rulesFromList, shouldAlert, type Presence, type Rules } from "./rules.js";
 
@@ -38,6 +39,7 @@ interface AppDevice {
 type Reported = Partial<Presence> & { source?: "app" | "link" };
 
 interface PushData {
+  phone?: PhoneSettings;
   vapid: { publicKey: string; privateKey: string };
   imageKey: string; // signs short-lived snapshot links for notifications
   subs: Sub[];
@@ -121,6 +123,10 @@ export class PushStore {
     this.save();
   }
   save() {
+    const phone = this.data.phone;
+    if (phone?.id && !this.data.apps.some(d => d.id === phone.id)) {
+      this.data.phone = { id: null, hours: phone.hours, since: 0, nudged: phone.nudged };
+    }
     if (!this.file) return;
     writeFileSync(`${this.file}.tmp`, JSON.stringify(this.data, null, 1), { mode: 0o600 });
     renameSync(`${this.file}.tmp`, this.file);
@@ -154,6 +160,7 @@ function checkSig(expected: string, exp: number, sig: string, now: number): bool
 export type SendFn = (sub: PushSubscription, payload: string, opts: webpush.RequestOptions) => Promise<{ statusCode: number }>;
 
 export interface PushOptions {
+  phoneEnabled?: boolean;
   store: PushStore;
   auth: AuthStore;
   cameras: string[];
@@ -298,22 +305,14 @@ export function createPush(o: PushOptions) {
         };
         const { headers, body } = apnsRequest(notice, now());
         try {
-          let r = await apns.send(d.env, d.token, headers, body);
-          if (r.status === 400 && r.reason === "BadDeviceToken") {
-            // A debug build's token sent to production (or the other way round): try the other one once, keep what works
-            const other: ApnsEnv = d.env === "sandbox" ? "production" : "sandbox";
-            const again = await apns.send(other, d.token, headers, body);
-            if (again.status === 200) {
-              d.env = other;
-              changed = true;
-            }
-            r = again.status === 200 ? again : r;
-          }
+          const env = d.env;
+          const r = await sendDevice(apns.send, d, headers, body);
+          if (env !== d.env) changed = true;
           if (r.status === 200) ok++;
           else {
             log(`${d.device} (app): ${r.status} ${r.reason ?? ""}`);
             if (tokenGone(r)) {
-              o.store.data.apps = o.store.data.apps.filter((x) => x.id !== d.id);
+              o.store.data.apps = o.store.data.apps.filter((x) => x.id !== d.id || x.token !== d.token);
               changed = true;
             }
           }
@@ -406,8 +405,20 @@ export function createPush(o: PushOptions) {
     return r.ok;
   }
 
+  const phone = phoneCheckIns(o, now, log);
   const r = express.Router();
   const me = (req: Request) => (req as Authed).user!;
+
+  if (o.phoneEnabled) {
+    r.post("/check-in/selected", (req, res) => {
+      const selected = phone.matches(me(req).id, req.body);
+      res.set("cache-control", "no-store").json({ selected, serverTime: selected ? now() : undefined });
+    });
+    r.post("/check-in", (req, res) => {
+      const status = phone.accept(me(req).id, req.body);
+      res.status(status).json({ ok: status === 200 });
+    });
+  }
 
   r.get("/key", (_req, res) => res.json({ publicKey: o.store.data.vapid.publicKey }));
 
@@ -460,12 +471,19 @@ export function createPush(o: PushOptions) {
   const Token = z.string().regex(/^[0-9a-fA-F]{16,200}$/).transform((t) => t.toLowerCase());
   r.post("/apns/register", (req, res) => {
     const body = z
-      .object({ token: Token, env: z.enum(["sandbox", "production"]), device: z.string().trim().min(1).max(60), app: z.string().max(30).default("") })
+      .object({ token: Token, previous: Token.optional(), env: z.enum(["sandbox", "production"]), device: z.string().trim().min(1).max(60), app: z.string().max(30).default("") })
       .safeParse(req.body);
     if (!body.success) return res.status(400).json({ error: "token (hex), env (sandbox|production) and device required" });
     const u = me(req);
     const { token, env, device, app } = body.data;
-    const had = o.store.data.apps.find((d) => d.token === token);
+    const prior = o.store.data.apps.find(d => d.token === body.data.previous);
+    const previous = prior?.userId === u.id ? prior : undefined;
+    // A transfer with the old credential can retire a selection, never inherit it across accounts.
+    if (prior && !previous && prior.id === o.store.data.phone?.id) phone.select({ id: null, hours: o.store.data.phone.hours });
+    const existing = o.store.data.apps.find(d => d.token === token);
+    // Never carry a selection to a token already owned by another registration.
+    const had = existing ?? previous;
+    if (previous && previous !== existing) o.store.data.apps = o.store.data.apps.filter(d => d !== previous);
     o.store.data.apps = o.store.data.apps.filter((d) => d.token !== token);
     o.store.data.apps.push({ id: had?.userId === u.id ? had.id : randomUUID(), userId: u.id, token, env, device, app, created: had?.userId === u.id ? had.created : Math.floor(Date.now() / 1000) });
     o.store.save();
@@ -613,7 +631,7 @@ export function createPush(o: PushOptions) {
     return at;
   }
 
-  return { router: r, sendAlert, sendTo, sendUrgent, sendNotice, report, wantsAlert: (id: string, p: NotifyPayload) => wants(id, p.camera) && passes(id, p), publicKey: o.store.data.vapid.publicKey };
+  return { phone, router: r, sendAlert, sendTo, sendUrgent, sendNotice, report, wantsAlert: (id: string, p: NotifyPayload) => wants(id, p.camera) && passes(id, p), publicKey: o.store.data.vapid.publicKey };
 }
 
 /** The open (no session) snapshot route for notification images; needs a valid, unexpired signature. */

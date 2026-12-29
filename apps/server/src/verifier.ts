@@ -1,3 +1,4 @@
+import { retryAt } from "./vision.js";
 import { claudeMaySee, type CameraConfig } from "./config.js";
 import { forCamera, type ByCamera } from "./claudemodel.js";
 import { isTransient, type Describer, type DescribeResult } from "./describer.js";
@@ -136,14 +137,14 @@ export function createVerifier(o: VerifierOptions) {
       const res = await describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup, ...(input.approach ? { approach: input.approach } : {}) });
       const status = statusOf(input.label, res);
       const checks = (recheck ? (prior.checks ?? 1) : 0) + 1;
-      const verdict: Verdict = { status, checked: input.label, actual: res.actual, description: res.description.trim(), model: describer.model, at: now(), attempts, track: input.key, checks, ...otherKindOf(input.label, res) };
+      const verdict: Verdict = { status, checked: input.label, actual: res.actual, description: res.description.trim(), model: res.model ?? describer.model, at: now(), attempts, track: input.key, checks, ...otherKindOf(input.label, res) };
       // kept by track too, whatever the label: presence reads a track's verdict after another track takes the key
       // (a hushed car stays hushed on the vehicle sensor, a verified person counts at once)
       keep(id, verdict, trackVerdictId(input.key));
       metrics.verifierChecks.inc({ result: status });
       metrics.verifierLastSuccess.set({}, now());
       // stage timings (measured, not guessed): how long Claude took, and how long after the first sighting it answered
-      log(`${cam.id} ${id}: ${input.label} → ${status} (${res.actual}; Claude ${((Date.now() - asked) / 1000).toFixed(1)} s, ${(now() - m.start).toFixed(1)} s after first sighting)`);
+      log(`${cam.id} ${id}: ${input.label} → ${status} (${res.actual}; ${res.model ?? describer.model} ${((Date.now() - asked) / 1000).toFixed(1)} s, ${(now() - m.start).toFixed(1)} s after first sighting)`);
       if (o.onVerdict) await o.onVerdict(m, cam, verdict).catch((e) => log(`${cam.id} ${id}: notify hook failed: ${e}`));
       if (m.severity !== "alert" && status !== "hushed") notYetAlert.set(id, now());
       else notYetAlert.delete(id);
@@ -153,14 +154,14 @@ export function createVerifier(o: VerifierOptions) {
         // a failed re-check keeps the earlier verdict (its description, its hushed or verified state)
         const n = (prior.recheckAttempts ?? 0) + 1;
         const again = isTransient(err) && n < MAX_ATTEMPTS;
-        keep(id, { ...prior, recheckAttempts: again ? n : MAX_ATTEMPTS });
+        keep(id, { ...prior, retryTrack: input?.key ?? m.key, retryAt: retryAt(err, n, now()), recheckAttempts: again ? n : MAX_ATTEMPTS });
         metrics.verifierChecks.inc({ result: again ? "retry" : "failed" });
         log(`${cam.id} ${id}: re-check ${again ? "hit a transient error, will retry" : "failed, earlier verdict kept"}: ${msg}`);
         return;
       }
       if (isTransient(err) && attempts < MAX_ATTEMPTS) {
         // leave a marker so the attempt counts, but keep it eligible for the next pass
-        keep(id, { status: "failed", checked: "", actual: "", description: "", model: describer.model, at: now(), attempts });
+        keep(id, { status: "failed", checked: "", actual: "", description: "", model: describer.model, at: now(), attempts, retryTrack: input?.key ?? m.key, retryAt: retryAt(err, attempts, now()) });
         metrics.verifierChecks.inc({ result: "retry" });
         log(`${cam.id} ${id}: transient error, will retry: ${msg}`);
         return;
@@ -173,10 +174,16 @@ export function createVerifier(o: VerifierOptions) {
     }
   }
 
+  // The retry belongs to the picture that failed. A new key must not inherit its cooldown.
+  function waiting(m: Moment, v: Verdict) {
+    return (v.retryAt ?? 0) > now() && (!v.retryTrack || !m.key || v.retryTrack === m.key);
+  }
+
   /** Does this moment need a (new) check? */
   function due(m: Moment): boolean {
     const v = verdictOf(m);
     if (!v) return true;
+    if (waiting(m, v)) return false;
     if (v.status === "failed") return (v.attempts ?? 0) < MAX_ATTEMPTS;
     if ((v.recheckAttempts ?? 0) >= MAX_ATTEMPTS) return false;
     // an alert-worthy detection took over from the one that was checked: after a non-person, or after a hushed one
@@ -201,14 +208,14 @@ export function createVerifier(o: VerifierOptions) {
     if (!people.length) return [];
     if (m.end != null && now() - m.end > PERSON_CHECK_AFTER_END_S) return [];
     const v = verdictOf(m);
-    const keyCovered = !v || (v.status === "failed" && (v.attempts ?? 0) < MAX_ATTEMPTS) || due(m); // the moment's check will look at its key
+    const keyCovered = !v || waiting(m, v) || (v.status === "failed" && (v.attempts ?? 0) < MAX_ATTEMPTS) || due(m); // the moment's check will look at its key
     const due_ = people.filter((a) => {
       if (a.end != null && now() - a.end > PERSON_CHECK_AFTER_END_S) return false;
       if (now() - a.since < (o.waitSeconds ?? 3)) return false;
       if (v && v.status !== "failed" && v.track === a.track) return false;
       if (a.track === m.key && keyCovered) return false;
       const own = o.store.get(trackVerdictId(a.track));
-      return !own || (own.status === "failed" && (own.attempts ?? 0) < MAX_ATTEMPTS);
+      return !own || (own.status === "failed" && (own.retryAt ?? 0) <= now() && (own.attempts ?? 0) < MAX_ATTEMPTS);
     });
     // every extra made counts toward the cap, retries included: a retry keeps its slot and runs, a new track takes
     // only a slot no extra has used
@@ -233,14 +240,14 @@ export function createVerifier(o: VerifierOptions) {
       if (!input || input.label !== "person") throw new Error("no snapshot for this person");
       const res = await describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup, ...(input.approach ? { approach: input.approach } : {}) });
       const status = statusOf(input.label, res);
-      keep(vid, { status, checked: "person", actual: res.actual, description: res.description.trim(), model: describer.model, at: now(), attempts, track, extra: true, ...otherKindOf(input.label, res) });
+      keep(vid, { status, checked: "person", actual: res.actual, description: res.description.trim(), model: res.model ?? describer.model, at: now(), attempts, track, extra: true, ...otherKindOf(input.label, res) });
       metrics.verifierChecks.inc({ result: status });
       metrics.verifierLastSuccess.set({}, now());
-      log(`${cam.id} ${m.id}: person ${track} (${track === m.key ? "the key, after its moment's check" : `under ${m.objects[0]} key`}) → ${status} (${res.actual}; Claude ${((Date.now() - asked) / 1000).toFixed(1)} s)`);
+      log(`${cam.id} ${m.id}: person ${track} (${track === m.key ? "the key, after its moment's check" : `under ${m.objects[0]} key`}) → ${status} (${res.actual}; ${res.model ?? describer.model} ${((Date.now() - asked) / 1000).toFixed(1)} s)`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const again = isTransient(err) && attempts < MAX_ATTEMPTS;
-      keep(vid, { status: "failed", checked: "person", actual: "", description: again ? "" : msg.slice(0, 200), model: describer.model, at: now(), attempts: again ? attempts : MAX_ATTEMPTS, track, extra: true });
+      keep(vid, { status: "failed", checked: "person", actual: "", description: again ? "" : msg.slice(0, 200), model: describer.model, at: now(), retryAt: retryAt(err, attempts, now()), attempts: again ? attempts : MAX_ATTEMPTS, track, extra: true });
       metrics.verifierChecks.inc({ result: again ? "retry" : "failed" });
       log(`${cam.id} ${m.id}: person ${track} ${again ? "hit a transient error, will retry" : "failed"}: ${msg}`);
     }

@@ -156,13 +156,13 @@ export function createWatcher(o: WatcherOptions) {
     let match: WatchMatch = { watch: w.id, userId: w.userId, text: w.text, track, score, status: "detected", at: now() };
     if (o.matcher && claudeMaySee(cam)) {
       if (!budgetLeft()) {
-        log(`${cam.id} ${m.id}: "${w.text}" waits (hourly check budget used)`);
+        log(`${cam.id} ${m.id}: watch ${w.id} waits (hourly check budget used)`);
         scored.delete(track); // try again next pass
         return;
       }
       const input = await o.source.verifyInput({ ...m, key: track });
       if (!input) {
-        log(`${cam.id} ${m.id}: "${w.text}": no snapshot for track ${track} yet`);
+        log(`${cam.id} ${m.id}: watch ${w.id}: no snapshot for track ${track} yet`);
         scored.delete(track); // its close-up may land a moment later: try again next pass, no budget spent
         return;
       }
@@ -172,13 +172,13 @@ export function createWatcher(o: WatcherOptions) {
         match = { ...match, status: res.matches ? "confirmed" : "rejected", description: res.description.trim() };
       } catch (err) {
         if (isTransient(err)) scored.delete(track); // retry next pass
-        log(`${cam.id} ${m.id}: "${w.text}" check failed: ${err instanceof Error ? err.message : err}`);
+        log(`${cam.id} ${m.id}: watch ${w.id} check failed: ${err instanceof Error ? err.message : err}`);
         return;
       }
     }
     const list = (o.store.data.matches[m.id] ??= []);
     list.push(match);
-    log(`${cam.id} ${m.id}: "${w.text}" ${match.status} (score ${score.toFixed(3)}, track ${track})`);
+    log(`${cam.id} ${m.id}: watch ${w.id} ${match.status} (score ${score.toFixed(3)}, track ${track})`);
     if (match.status !== "rejected" && now() - m.start <= LOOKBACK && now() - (lastPushed.get(w.id) ?? 0) >= (o.cooldownSeconds ?? 600)) {
       const base = (o.publicUrl ?? "").replace(/\/$/, "");
       const payload: NotifyPayload = {
@@ -198,7 +198,7 @@ export function createWatcher(o: WatcherOptions) {
           match.pushed = true;
         }
       } catch (err) {
-        log(`${cam.id} ${m.id}: "${w.text}" push failed: ${err instanceof Error ? err.message : err}`);
+        log(`${cam.id} ${m.id}: watch ${w.id} push failed: ${err instanceof Error ? err.message : err}`);
       }
     }
     o.store.save();

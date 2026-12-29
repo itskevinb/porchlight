@@ -2,6 +2,7 @@ import { chmodSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import express, { type Request } from "express";
 import { z } from "zod";
+import { Selection, type phoneCheckIns } from "./phone.js";
 import type { Authed } from "./auth.js";
 import { loadJson, saveJson } from "./jsonfile.js";
 
@@ -12,9 +13,10 @@ import { loadJson, saveJson } from "./jsonfile.js";
 
 // docs/api-design.md §6 and §11. Reads (phases 1-2), then the ones that change something (phase 3), each its own choice.
 // Indoor cameras give state only through any key: presence, health, pauses; never moments, pictures or footage.
-export const SCOPES = ["state:read", "moments:read", "media:read", "recordings:read", "control", "pause", "ask"] as const;
+export const SCOPES = ["state:read", "moments:read", "media:read", "recordings:read", "control", "pause", "ask", "phone:read"] as const;
 export type Scope = (typeof SCOPES)[number];
 export const SCOPE_NAMES: Record<Scope, string> = {
+  "phone:read": "Selected phone’s home or away status and confirmation time (independent of cameras)",
   "state:read": "Who is there, camera health, pauses and the live event stream",
   "moments:read": "Moments, the day's recap and search (outdoor cameras, no names)",
   "media:read": "Pictures and clips of those moments, and a live frame (outdoor cameras)",
@@ -178,6 +180,7 @@ export function apiKeyRoutes(o: {
   store: ApiKeyStore | null;
   isAdmin: (req: Request) => boolean;
   cameras: () => { id: string; name: string }[];
+  phone?: ReturnType<typeof phoneCheckIns>;
   status: () => unknown;
 }) {
   const r = express.Router();
@@ -188,8 +191,14 @@ export function apiKeyRoutes(o: {
       scopes: SCOPES.map((id) => ({ id, name: SCOPE_NAMES[id] })),
       cameras: o.cameras(),
       expiryDays: EXPIRY_DAYS,
+      phone: o.phone?.settings(),
       status: o.status(),
     });
+  });
+  r.post("/phone", (req, res) => {
+    const choice = Selection.safeParse(req.body);
+    if (!o.store || !choice.success || !o.phone?.select(choice.data)) return res.status(400).json({ error: "Choose a registered phone and 2–24 hours" });
+    res.json({ ok: true });
   });
   r.post("/", (req, res) => {
     if (!o.store) return res.status(409).json({ error: "The API is off on this install (api.enabled in the config)" });

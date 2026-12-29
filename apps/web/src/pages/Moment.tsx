@@ -383,7 +383,7 @@ export function MomentPage({ id }: { id: string }) {
           ))}
           {m.verdict && (
             <span className={m.verdict.status === "hushed" ? "chip chip-hushed" : "chip"}>
-              {m.verdict.status === "verified" ? "checked by Claude" : m.verdict.status === "hushed" ? hushNote(m) : "Claude wasn't sure"}
+              {m.verdict.status === "verified" ? "verified" : m.verdict.status === "hushed" ? hushNote(m) : "uncertain"}
             </span>
           )}
           {m.objects.map((o) => (

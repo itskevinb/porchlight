@@ -159,3 +159,14 @@ export function apnsRequest(n: AppNotice, now: number): { headers: Record<string
   };
   return { headers, body: JSON.stringify(body) };
 }
+
+/** Debug and distribution builds can disagree about the environment. Remember a successful correction. */
+export async function sendDevice(send: ApnsSend, device: { env: ApnsEnv; token: string }, headers: Record<string, string>, body: string) {
+  const first = await send(device.env, device.token, headers, body);
+  if (first.status !== 400 || first.reason !== "BadDeviceToken") return first;
+  const other = device.env === "sandbox" ? "production" : "sandbox";
+  const again = await send(other, device.token, headers, body);
+  if (again.status !== 200) return first;
+  device.env = other;
+  return again;
+}

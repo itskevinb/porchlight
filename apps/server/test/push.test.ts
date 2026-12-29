@@ -314,6 +314,13 @@ describe("presence", () => {
       await s.push.sendAlert(alert("front_porch"));
       expect(s.sent).toHaveLength(1);
 
+      // An API check-in saying the opposite must never affect real alert delivery.
+      const token = "f".repeat(64);
+      await post(base, "/api/push/apns/register", { token, device: "Phone", env: "sandbox" }, kc);
+      const phone = s.push.phone;
+      phone.select({ id: phone.settings().devices[0].id, hours: 3 });
+      const at = Date.UTC(2026, 9, 16, 16) / 1000;
+      expect(phone.accept(alex.id, { token, state: "away", at })).toBe(200);
       // phone says home (no session needed): not told
       expect((await fetch(`${base}${path}/home`, { method: "POST" })).status).toBe(200);
       s.sent.length = 0;
@@ -322,6 +329,7 @@ describe("presence", () => {
       const st = await (await fetch(`${base}/api/push/status`, { headers: { cookie: kc } })).json();
       expect(st.presence).toMatchObject({ linked: true, state: "home" });
 
+      expect(phone.accept(alex.id, { token, state: "home", at: at + 1 })).toBe(200);
       // phone says away: told
       await fetch(`${base}${path}/away`, { method: "POST" });
       await s.push.sendAlert(alert("front_porch"));

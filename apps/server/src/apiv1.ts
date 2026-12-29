@@ -73,6 +73,10 @@ export const CamerasResponse = z.object({
   ),
 });
 export const HealthResponse = z.object({ at: z.number(), cameras: z.array(z.object({ camera: z.string(), health: Health })) });
+const PhoneResponse = z.object({
+  state: z.enum(["home", "away", "unknown"]),
+  lastConfirmedAt: z.iso.datetime().nullable().describe("Observation time, retained on expiry, null until confirmed"),
+});
 const ErrorS = z.object({ error: z.string() });
 const PresenceEventS = z.object({ at: z.number(), camera: z.string(), kind: z.enum(STATE_KINDS as unknown as [string, ...string[]]), state: KindState });
 const MomentEventS = z.object({
@@ -192,6 +196,7 @@ const json = (schema: z.ZodType): Body => ({ kind: "json", schema });
 const jpeg = (description: string): Body => ({ kind: "binary", type: "image/jpeg", description });
 
 export const OPS: Op[] = [
+  { method: "get", path: "/phone", scope: "phone:read", summary: "Selected phone, independent of alert settings", ok: json(PhoneResponse) },
   // phase 1: state:read
   { method: "get", path: "/cameras", scope: "state:read", summary: "The key's cameras", ok: json(CamerasResponse) },
   { method: "get", path: "/state", scope: "state:read", summary: "Who is at each camera now (and smoke / CO where a camera listens)", ok: json(StateResponse) },
@@ -364,6 +369,7 @@ export interface V1Inner {
 }
 
 export interface ApiV1Options {
+  phone?: () => z.infer<typeof PhoneResponse>;
   store: ApiKeyStore;
   presence: Pick<Presence, "state" | "subscribe">;
   cameras: CameraConfig[];
@@ -499,6 +505,10 @@ function buildRouter(o: ApiV1Options, inner: V1Inner): Router {
   const bad = (res: Response, e: z.ZodError) => res.status(400).json({ error: e.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; ") });
 
   // ---- phase 1: state:read ----
+
+  r.get("/phone", keyed("phone:read"), (_req, res) => {
+    res.set("cache-control", "no-store").json(PhoneResponse.parse(o.phone?.() ?? { state: "unknown", lastConfirmedAt: null }));
+  });
 
   r.get("/cameras", keyed("state:read"), (req, res) => {
     const allowed = (req as Keyed).apiCameras;

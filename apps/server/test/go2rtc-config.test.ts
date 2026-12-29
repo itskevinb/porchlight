@@ -141,6 +141,7 @@ describe.skipIf(!PRIVATE)("go2rtc's API is closed to the LAN except what the LAN
 
     it("the app gets MQTT_PASSWORD and ANTHROPIC_API_KEY from .env", () => {
       expect(compose).toContain("MQTT_PASSWORD: ${MQTT_PASSWORD:-}");
+      expect(compose).toContain("OPENAI_API_KEY: ${OPENAI_API_KEY:-}");
       expect(compose).toContain("ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}");
     });
   });

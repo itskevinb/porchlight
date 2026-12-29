@@ -172,6 +172,7 @@ const Config = z.object({
       starredKeepDays: z.number().int().positive().max(365).optional(), // stars.ts keeps a star 400 days
     })
     .optional(),
+  visionPrimary: z.enum(["claude", "sol"]).default("claude"),
   claude: z
     .object({
       model: z.string().default("claude-haiku-5-5"),

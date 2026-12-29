@@ -102,6 +102,7 @@ export interface SiteOptions {
   isAdmin: (req: Request) => boolean;
   /** What's in effect now. */
   timeZone: string;
+  vision?: "sol" | "claude" | "off";
   claude: "server" | "app" | null; // where the key in use came from (server = credential/env, can't change here)
   check?: (key: string) => Promise<string | null>;
   restart?: () => void;
@@ -118,7 +119,7 @@ export function siteRoutes(o: SiteOptions): Router {
   r.use(adminOnly(o.isAdmin, "Only an admin can change this"));
 
   r.get("/", (_req, res) => {
-    res.json({ timeZone: o.timeZone, claude: o.claude, boot: BOOT, storage: o.storage?.() ?? null });
+    res.json({ timeZone: o.timeZone, claude: o.claude, vision: o.vision, boot: BOOT, storage: o.storage?.() ?? null });
   });
 
   r.put("/", async (req, res) => {

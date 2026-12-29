@@ -86,28 +86,32 @@ Open `http://<this machine>:8090`, enter the setup code from that log line and y
 code; passkeys and phone notifications need HTTPS. Full guide, storage on another disk or a NAS, the Intel GPU, and
 HTTPS: [docker/README.md](docker/README.md).
 
-## Privacy: what goes to Anthropic
+## Privacy: what goes to Anthropic and OpenAI
 Everything runs on your machine. **Nothing is sent to Anthropic unless you add your own API key** in Settings → This
 install (or the `ANTHROPIC_API_KEY` line in `.env`). Claude is optional and bring-your-own-key; you pay Anthropic for
-what you use. With a key, and only for **outdoor** cameras that have the Claude options on, these go to Anthropic's API:
+what you use. Claude handles Ask and is the default for picture checks. With server config `"visionPrimary": "sol"`
+and a server `OPENAI_API_KEY`, **OpenAI receives the outdoor pictures and text below first**, including watch
+phrases and camera notes. The request sets `store: false`. Anthropic can receive the same data on failure or
+timeout. Without the OpenAI key, checks go directly to Anthropic. Settings → This install shows the active route.
+Picture checks only run on **outdoor** cameras with checks enabled. Ask remains Anthropic-only.
 - **Alert and person checks:** for each alert and each person moment, two pictures: the whole frame with the
   detection outlined, and a close-up of it, plus the camera's name and the detected label. A moment can be checked up
-  to three times. Claude's answer hushes false alarms; a hushed moment stays in the list, nothing is deleted.
+  to three times. The verdict hushes false alarms; a hushed moment stays in the list, nothing is deleted.
 - **"Alert in your words":** for each new close-up on such a camera, the same two pictures and your phrase.
 - **Package check**, if you turn it on for a camera: before and after pictures of a visit.
 - **Ask:** your question and a **text** log of recent moments on every camera that person can see, **indoor cameras and
   sounds included**: start time, how long, the camera's name and whether it is indoor, the labels (person, dog, smoke
-  alarm, glass breaking...), the zone, the names of people you have named, and Claude's earlier descriptions of
+  alarm, glass breaking...), the zone, the names of people you have named, and earlier descriptions of
   outdoor moments. Only text; no pictures.
 
-Close-ups of people can show their faces, so those pictures do go to Anthropic when the checks above are on. What is
+Close-ups of people can show their faces, so those pictures go to the providers described above when the checks above are on. What is
 **never** sent, with or without a key: any **picture** from an indoor camera (a camera set as indoor can't be
 configured to send pictures), recordings, face vectors and the face-recognition model's work (matching runs on your
 machine; only the name you gave someone appears in Ask's text), and **audio**: what a microphone heard is analysed
 locally, though the *fact* that an alarm, glass or a bark was heard (a label and a time) appears in Ask's text log like
 any other moment. Search by appearance runs locally. Phone
 alerts go through your phone maker's push service, end to end encrypted. Porchlight collects no telemetry. How
-Anthropic handles what you send is covered by their terms for the API.
+each provider handles what you send is covered by its API terms.
 
 ## Home Assistant and the API
 Both are off until you turn them on.

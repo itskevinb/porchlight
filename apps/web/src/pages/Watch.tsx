@@ -88,8 +88,8 @@ export function WatchPage({ id }: { id: string }) {
     : preview.confirmed.length === 0
       ? "Matched by the look alone, inside the house: no picture is sent anywhere."
       : preview.confirmed.length >= chosen.length
-        ? "Counts are before Claude's check: Claude looks at each match before telling you and drops the ones that don't fit."
-        : `On ${names(preview.confirmed)}, Claude looks at each match before telling you. The other cameras alert on the look alone (their pictures never leave the house).`;
+        ? "These counts include possible matches. Porchlight checks each picture before sending an alert."
+        : `On ${names(preview.confirmed)}, Porchlight checks each picture before telling you. The other cameras alert on the look alone (their pictures never leave the house).`;
   function names(ids: string[]) {
     return ids.map((i) => cameras.find((c) => c.id === i)?.name ?? i).join(", ");
   }

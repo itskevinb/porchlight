@@ -37,11 +37,12 @@ const fam = (name: string, type: "counter" | "gauge", help: string, results?: st
 };
 
 export const metrics = {
-  verifierChecks: fam("porchlight_verifier_checks_total", "counter", "Claude checks by result (verified, hushed, unsure, failed, retry)", [
+  visionAttempts: fam("porchlight_vision_attempts_total", "counter", "Picture checks by task, provider and result"),
+  verifierChecks: fam("porchlight_verifier_checks_total", "counter", "Camera checks by result (verified, hushed, unsure, failed, retry)", [
     "verified", "hushed", "unsure", "failed", "retry",
   ]), // PorchlightVerifierFailing
-  verifierLastSuccess: fam("porchlight_verifier_last_success_timestamp_seconds", "gauge", "When a Claude check last succeeded"),
-  verifierUnchecked: fam("porchlight_verifier_unchecked_total", "counter", "Alert moments Claude couldn't check, so nothing was pushed (reason: no_snapshot, failed)"),
+  verifierLastSuccess: fam("porchlight_verifier_last_success_timestamp_seconds", "gauge", "When a camera check last succeeded"),
+  verifierUnchecked: fam("porchlight_verifier_unchecked_total", "counter", "Alert moments vision couldn't check, so nothing was pushed (reason: no_snapshot, failed)"),
   claudeModelUnknown: fam("porchlight_claude_model_unknown", "gauge", "1 when a configured Claude model name doesn't exist at Anthropic (checked at start; every check on it fails)"), // PorchlightClaudeModelUnknown
   verifierBudgetWaiting: fam("porchlight_verifier_budget_waiting", "gauge", "Moments waiting because the hourly Claude budget is spent (0 = not spent)"),
   pushStoreBroken: fam("porchlight_push_store_broken", "gauge", "1 when push.json couldn't be read and pushes are off (the file is left as it was)"),
@@ -72,6 +73,15 @@ export const metrics = {
   doorbellRings: fam("porchlight_doorbell_rings_total", "counter", "Doorbell rings by result (rung, too_fast = 429, failed) and status (202, 2xx, 401, 403, 429, 502, 503, other, timeout, network)"),
   cameraHealth: fam("porchlight_camera_health", "gauge", "1 on each camera's current health state (health.ts: ok, offline, covered, dark, blurry, moved, lost, unknown), 0 on the others"),
 };
+
+// Include the first failure after startup in increase(), even on a quiet camera.
+for (const task of ["verification", "match", "delivery", "reminder"]) {
+  for (const provider of ["sol", "claude"]) {
+    for (const result of ["ok", "failed", "timeout"]) metrics.visionAttempts.inc({ task, provider, result }, 0);
+  }
+  metrics.visionAttempts.inc({ task, provider: "sol", result: "unavailable" }, 0);
+  if (task === "verification") metrics.visionAttempts.inc({ task, provider: "sol", result: "bypassed" }, 0);
+}
 
 export function render(): string {
   const out: string[] = [];

@@ -24,6 +24,11 @@ export function ApiAccessPage() {
   useEffect(() => void (document.title = "API and Home Assistant · Porchlight"), []);
 
   const d = s.data;
+  const phone = d?.phone;
+  const savePhone = (id: string | null, hours: number) => run(async () => {
+    await apiKeys.phone(id, hours);
+    s.reload();
+  });
   const ha = d?.status.homeAssistant ?? null;
   const camName = (id: string) => d?.cameras.find((c) => c.id === id)?.name ?? id;
   const working = (d?.keys ?? []).filter((k) => keyState(k) === "working");
@@ -83,6 +88,25 @@ export function ApiAccessPage() {
             <Row label={haLine(ha)} />
             {ha?.entityIds?.slice(0, 40).map((id) => <Row key={id} label={<code>{id}</code>} />)}
           </Group>
+
+          {d.status.api && phone && (
+            <Group title="Phone for the API" footer="Keys with phone:read can see whether this phone is home. Changing phones clears the last confirmation. Location must be on in the app. Away mode only affects alerts.">
+              <label className="row row-field">
+                <span className="row-label">Phone</span>
+                <select disabled={busy} value={phone.id ?? ""} onChange={e => savePhone(e.target.value || null, phone.hours)}>
+                  <option value="">None</option>
+                  {phone.devices.map(x => <option key={x.id} value={x.id}>{x.name} · {when(x.created)}</option>)}
+                </select>
+              </label>
+              <label className="row row-field">
+                <span className="row-label">Unknown after</span>
+                <select disabled={busy} value={phone.hours} onChange={e => savePhone(phone.id, Number(e.target.value))}>
+                  {Array.from({ length: 23 }, (_, i) => <option key={i} value={i + 2}>{i + 2} hours</option>)}
+                </select>
+              </label>
+              {phone.id && <Row label={`Last check-in · ${phone.lastCheckIn ? lastUsed(phone.lastCheckIn) : "Never"}${phone.reporting ? "" : " · Not reporting"}`} />}
+            </Group>
+          )}
 
           {made && (
             <Group footer="You'll see this key once: copy it now. It works until you revoke it here.">

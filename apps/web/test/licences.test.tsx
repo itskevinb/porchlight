@@ -54,11 +54,11 @@ describe("the source notice (AGPL-3.0 section 13, 4.4)", () => {
   });
 });
 
-describe("what the app says goes to Anthropic (4.5)", () => {
+describe("what the app says goes to Anthropic and OpenAI (4.5)", () => {
   it("matches the README: close-ups that can show faces, up to three checks, packages, and Ask's log with indoor cameras", () => {
     const text = src("pages/Install.tsx").replace(/\s+/g, " ");
     expect(text).not.toContain("one snapshot of each outdoor alert");
-    for (const s of ["alerts and people", "can show a face", "up to three times", "Alert in your words", "package check", "indoor cameras and heard sounds included", "Never sent: any picture from an indoor camera"])
+    for (const s of ["OpenAI checks outdoor pictures first", "Anthropic (Claude) can receive the same pictures and text", "Outdoor picture checks are off", "Only Anthropic receives Ask", "alerts and people", "can show a face", "up to three times", "Alert in your words", "package check", "indoor cameras and heard sounds included", "Never sent: any picture from an indoor camera"])
       expect(text, s).toContain(s);
   });
 });

@@ -1,5 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import { cameraVision, type SolKey } from "./vision.js";
 import { z } from "zod/v4";
 import { approachFacts, type Approach } from "./approach.js";
 
@@ -26,7 +25,7 @@ export interface DescribeInput {
 
 export interface Describer {
   model: string;
-  describe(input: DescribeInput): Promise<DescribeResult>;
+  describe(input: DescribeInput): Promise<DescribeResult & { model?: string }>;
 }
 
 const LABEL: Record<string, string> = {
@@ -53,44 +52,18 @@ export function prompt(input: Omit<DescribeInput, "frame" | "closeup">): string 
   ].join(" ");
 }
 
-export function claudeDescriber(apiKey: string, model = "claude-haiku-5-5", thinking: "adaptive" | "disabled" = "adaptive"): Describer {
-  const client = new Anthropic({ apiKey, maxRetries: 2, timeout: 60_000 });
+export function claudeDescriber(apiKey: string, model = "claude-haiku-5-5", thinking: "adaptive" | "disabled" = "adaptive", solKey?: SolKey): Describer {
+  const check = cameraVision(apiKey, model, solKey, thinking);
   return {
     model,
     async describe(input) {
-      const jpeg = (b: Buffer) => ({
-        type: "image" as const,
-        source: { type: "base64" as const, media_type: "image/jpeg" as const, data: b.toString("base64") },
-      });
-      const response = await client.messages.parse({
-        model,
-        max_tokens: 2048,
-        output_config: { effort: "low", format: zodOutputFormat(DescribeResult) },
-        ...(thinking === "disabled" ? { thinking: { type: "disabled" as const } } : {}),
-        messages: [{ role: "user", content: [jpeg(input.frame), jpeg(input.closeup), { type: "text", text: prompt(input) }] }],
-      });
-      if (response.stop_reason === "refusal") throw new DescribeRefused(response.stop_details?.category ?? null);
-      if (!response.parsed_output) throw new Error(`no parsed output (stop_reason ${response.stop_reason})`);
-      return response.parsed_output;
+      const text = prompt(input);
+      return check("verification", DescribeResult, [input.frame, input.closeup], text);
     },
   };
 }
 
-export class DescribeRefused extends Error {
-  constructor(public category: string | null) {
-    super(`refused${category ? ` (${category})` : ""}`);
-  }
-}
-
-/** Transient failures are retried on a later pass; anything else is recorded as failed for that moment. */
-export function isTransient(err: unknown): boolean {
-  return (
-    err instanceof Anthropic.RateLimitError ||
-    err instanceof Anthropic.InternalServerError ||
-    err instanceof Anthropic.APIConnectionError ||
-    (err instanceof Anthropic.APIError && (err.status === 529 || err.status === 408))
-  );
-}
+export { isTransient } from "./vision.js";
 
 // Alerts described in words (watches.ts): CLIP proposes a close-up that looks like what someone asked to hear about;
 // on cameras Claude checks, Claude confirms it before the push. Same two pictures as the verifier, same "outlined area"
@@ -111,7 +84,7 @@ export interface MatchInput {
 
 export interface Matcher {
   model: string;
-  match(input: MatchInput): Promise<MatchResult>;
+  match(input: MatchInput): Promise<MatchResult & { model?: string }>;
 }
 
 export function matchPrompt(input: Omit<MatchInput, "frame" | "closeup">): string {
@@ -125,24 +98,13 @@ export function matchPrompt(input: Omit<MatchInput, "frame" | "closeup">): strin
   ].join(" ");
 }
 
-export function claudeMatcher(apiKey: string, model = "claude-haiku-5-5"): Matcher {
-  const client = new Anthropic({ apiKey, maxRetries: 2, timeout: 60_000 });
+export function claudeMatcher(apiKey: string, model = "claude-haiku-5-5", solKey?: SolKey): Matcher {
+  const check = cameraVision(apiKey, model, solKey);
   return {
     model,
     async match(input) {
-      const jpeg = (b: Buffer) => ({
-        type: "image" as const,
-        source: { type: "base64" as const, media_type: "image/jpeg" as const, data: b.toString("base64") },
-      });
-      const response = await client.messages.parse({
-        model,
-        max_tokens: 2048,
-        output_config: { effort: "low", format: zodOutputFormat(MatchResult) },
-        messages: [{ role: "user", content: [jpeg(input.frame), jpeg(input.closeup), { type: "text", text: matchPrompt(input) }] }],
-      });
-      if (response.stop_reason === "refusal") throw new DescribeRefused(response.stop_details?.category ?? null);
-      if (!response.parsed_output) throw new Error(`no parsed output (stop_reason ${response.stop_reason})`);
-      return response.parsed_output;
+      const text = matchPrompt(input);
+      return check("match", MatchResult, [input.frame, input.closeup], text);
     },
   };
 }

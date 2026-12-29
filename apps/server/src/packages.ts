@@ -38,6 +38,7 @@ export interface Reminder {
   at: number;
   /** there / gone: Claude's answer; failed: no answer after the tries (no push). */
   result: "there" | "gone" | "failed" | "pending";
+  retryAt?: number;
   attempts: number;
   pushed: boolean;
   note?: string;

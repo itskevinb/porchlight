@@ -208,7 +208,7 @@ export function createNotifier(o: NotifierOptions) {
     if (!cam.notify.labels.includes(v.checked)) return null;
     // Claude called a "person" real but says it's a dog (pets.ts): an animal pushes only if the camera lists it
     if (isAnimalVerdict(v, cam.notify.labels)) {
-      log(`${cam.id} ${m.id}: not pushed (Claude says it's ${v.actual}, not a ${v.checked})`);
+      log(`${cam.id} ${m.id}: not pushed (vision says it's ${v.actual}, not a ${v.checked})`);
       return null;
     }
     const what = NOUN[v.checked] ?? v.checked;
@@ -220,7 +220,7 @@ export function createNotifier(o: NotifierOptions) {
       label: v.checked,
       status: v.status,
       title: `${cam.name}: ${what}`,
-      message: v.status === "verified" && v.description ? v.description : `${what} (Claude wasn't sure)`,
+      message: v.status === "verified" && v.description ? v.description : `${what} (uncertain)`,
       image: imageFor(m),
       url: linkFor(m),
     };

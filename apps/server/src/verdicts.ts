@@ -9,6 +9,8 @@ export interface Verdict {
   description: string;
   model: string;
   at: number; // epoch seconds
+  retryAt?: number;
+  retryTrack?: string; // May differ from the retained verdict track during a re-check.
   attempts?: number;
   track?: string; // the detection that was checked (MomentSource VerifyInput.key)
   checks?: number; // Claude calls that ended in a verdict for this moment (re-checks are capped)

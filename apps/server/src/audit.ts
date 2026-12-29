@@ -361,7 +361,7 @@ export const NOT_SETTINGS: RegExp[] = [
   /^\/api\/csp-report$/,
   /^\/api\/v1\//, // API keys: their own lines (kind api), written by apiv1.ts with the key's name
   /^\/api\/presence\//,
-  /^\/api\/push\/(presence|subscribe|apns\/register|test)$/,
+  /^\/api\/push\/(presence|check-in(\/selected)?|subscribe|apns\/register|test)$/,
   /^\/api\/moments\/reviewed$/,
   /^\/api\/(ask|search)$/,
   /^\/api\/watches\/preview$/,

@@ -1,5 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import { cameraVision, retryAt, type SolKey } from "./vision.js";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { loadJson, saveJson } from "./jsonfile.js";
@@ -32,6 +31,7 @@ export interface Delivery extends DeliveryResult {
   status: "done" | "failed" | "no_frames";
   at: number;
   model: string;
+  retryAt?: number;
   attempts: number;
   /** The visit's camera and end (stored since 2026-12; packages.ts orders checks by it). */
   camera?: string;
@@ -41,7 +41,7 @@ export interface Delivery extends DeliveryResult {
 export interface DeliveryJudge {
   model: string;
   /** `prompt` replaces the delivery question (the evening "still there?" check, packages.ts). */
-  judge(i: { before: Buffer; after: Buffer; cameraNote: string; prompt?: string }): Promise<DeliveryResult>;
+  judge(i: { before: Buffer; after: Buffer; cameraNote: string; prompt?: string }): Promise<DeliveryResult & { model?: string }>;
 }
 
 export function deliveryPrompt(cameraNote: string): string {
@@ -55,21 +55,13 @@ export function deliveryPrompt(cameraNote: string): string {
   ].join(" ");
 }
 
-export function claudeDeliveryJudge(apiKey: string, model = "claude-haiku-5-5"): DeliveryJudge {
-  const client = new Anthropic({ apiKey, maxRetries: 2, timeout: 60_000 });
-  const jpeg = (b: Buffer) => ({ type: "image" as const, source: { type: "base64" as const, media_type: "image/jpeg" as const, data: b.toString("base64") } });
+export function claudeDeliveryJudge(apiKey: string, model = "claude-haiku-5-5", solKey?: SolKey): DeliveryJudge {
+  const check = cameraVision(apiKey, model, solKey);
   return {
     model,
     async judge({ before, after, cameraNote, prompt }) {
-      const r = await client.messages.parse({
-        model,
-        max_tokens: 1024,
-        output_config: { effort: "low", format: zodOutputFormat(DeliveryResult) },
-        messages: [{ role: "user", content: [jpeg(before), jpeg(after), { type: "text", text: prompt ?? deliveryPrompt(cameraNote) }] }],
-      });
-      if (r.stop_reason === "refusal") throw new Error("refused");
-      if (!r.parsed_output) throw new Error(`no parsed output (stop_reason ${r.stop_reason})`);
-      return r.parsed_output;
+      const text = prompt ?? deliveryPrompt(cameraNote);
+      return check(prompt ? "reminder" : "delivery", DeliveryResult, [before, after], text);
     },
   };
 }
@@ -273,7 +265,7 @@ export function createDeliveryChecker(o: {
     // a real person, or one Claude mistook for the parcel they carried (before the 2026-10-15 prompt fix)
     if (v.status !== "verified" && v.status !== "unsure" && !(v.status === "hushed" && v.actual === "package")) return false;
     const d = o.store.get(m.id);
-    return !d || (d.status === "failed" && d.attempts < MAX_ATTEMPTS);
+    return !d || (d.status === "failed" && (d.retryAt ?? 0) <= now() && d.attempts < MAX_ATTEMPTS);
   }
 
   async function check(m: Moment, cam: CameraConfig) {
@@ -303,12 +295,12 @@ export function createDeliveryChecker(o: {
       const d: Delivery = { ...base, status: "done", ...r, description: r.description.trim() };
       o.store.set(m.id, d, { before, after, camera: cam.id, start: m.start });
       metrics.deliveries.inc({ result: r.left ? "left" : r.taken ? "taken" : "nothing" });
-      log(`${cam.id} ${m.id}: left=${r.left} taken=${r.taken} (${d.description})`);
+      log(`${cam.id} ${m.id}: left=${r.left} taken=${r.taken} (${d.model})`);
       const sat = r.taken ? o.packages?.satFor(m.id) : undefined;
       if ((r.left || r.taken) && o.onDelivery) await o.onDelivery(m, cam, { ...d, sat }, after).catch((e) => log(`${cam.id} ${m.id}: notify failed: ${e}`));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      o.store.set(m.id, { ...base, status: "failed", left: false, taken: false, description: msg.slice(0, 200), attempts: isTransient(err) ? attempts : MAX_ATTEMPTS });
+      o.store.set(m.id, { ...base, status: "failed", left: false, taken: false, description: msg.slice(0, 200), retryAt: retryAt(err, attempts, now()), attempts: isTransient(err) ? attempts : MAX_ATTEMPTS });
       metrics.deliveries.inc({ result: "failed" });
       log(`${cam.id} ${m.id}: failed: ${msg}`);
     }
@@ -450,6 +442,7 @@ export function createDeliveryChecker(o: {
       for (const p of mine) {
         const prior = tr.reminder(p.id);
         if (prior && (prior.result === "there" || prior.result === "gone" || prior.attempts >= MAX_ATTEMPTS)) continue;
+        if ((prior?.retryAt ?? 0) > now()) { waiting = true; continue; }
         if (!budgetLeft()) {
           waiting = true;
           break;
@@ -475,8 +468,8 @@ export function createDeliveryChecker(o: {
   /** One Claude call: the package's after picture vs a frame from now. Not answered = no push (a guess would be noise). */
   async function confirm(p: Package, cam: CameraConfig, tries: number, day: string) {
     const t = now();
-    const rec = (result: "there" | "gone" | "failed", note: string, attempts = tries + 1) =>
-      o.packages!.setReminder(p.id, { day, at: t, result, attempts, pushed: false, note: note.slice(0, 200) });
+    const rec = (result: "there" | "gone" | "failed", note: string, attempts = tries + 1, retryAt?: number) =>
+      o.packages!.setReminder(p.id, { day, at: t, result, retryAt, attempts, pushed: false, note: note.slice(0, 200) });
     let before: Buffer | null = null;
     let current: Buffer | null = null;
     try {
@@ -497,10 +490,10 @@ export function createDeliveryChecker(o: {
       const a = await forCamera(o.judge, cam).judge({ before, after: current, cameraNote: cam.note ?? cam.name.toLowerCase(), prompt: reminderPrompt(cam.note ?? cam.name.toLowerCase()) });
       rec(a.taken ? "gone" : "there", a.description.trim());
       metrics.deliveries.inc({ result: a.taken ? "reminder_gone" : "reminder_there" });
-      log(`${cam.id} ${p.id}: package left at ${clockAt(p.since, o.reminder!.timeZone)} ${a.taken ? "is gone" : "is still there"} (${a.description.trim()})`);
+      log(`${cam.id} ${p.id}: package left at ${clockAt(p.since, o.reminder!.timeZone)} ${a.taken ? "is gone" : "is still there"}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      rec("failed", msg, isTransient(err) ? tries + 1 : MAX_ATTEMPTS);
+      rec("failed", msg, isTransient(err) ? tries + 1 : MAX_ATTEMPTS, retryAt(err, tries + 1, now()));
       metrics.deliveries.inc({ result: "failed" });
       log(`${cam.id} ${p.id}: package reminder check failed: ${msg}`);
     }

@@ -33,6 +33,7 @@ export interface HaStatus {
 }
 
 export interface ApiSettings {
+  phone?: { lastCheckIn: number | null; reporting: boolean; id: string | null; hours: number; devices: { id: string; name: string; created: number }[] };
   keys: ApiKey[];
   scopes: { id: string; name: string }[];
   cameras: { id: string; name: string }[];
@@ -42,6 +43,7 @@ export interface ApiSettings {
 
 export const apiKeys = {
   get: () => http<ApiSettings>("/api/setup/api-keys"),
+  phone: (id: string | null, hours: number) => http("/api/setup/api-keys/phone", { method: "POST", body: { id, hours } }),
   create: (body: { name: string; scopes: string[]; cameras: string[] | null; remote: boolean; expiresDays: number | null }) =>
     http<{ key: ApiKey; token: string }>("/api/setup/api-keys", { method: "POST", body }),
   revoke: (id: string) => http<{ ok: true }>(`/api/setup/api-keys/${encodeURIComponent(id)}`, { method: "DELETE" }),

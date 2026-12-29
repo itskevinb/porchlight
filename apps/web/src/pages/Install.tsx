@@ -10,6 +10,7 @@ import { inHouse } from "../zone";
 
 interface Site {
   timeZone: string;
+  vision?: "sol" | "claude" | "off";
   claude: "server" | "app" | null; // server = set on the server (can't change here)
   boot: string; // changes when the app restarts
   storage: {
@@ -153,14 +154,15 @@ export function InstallPage() {
             title="Claude"
             footer={
               <>
-                Claude checks alerts and people on outdoor cameras (hushes false alarms, says what happened), writes
-                the package check and answers Ask. What it gets, from outdoor cameras with Claude on: two pictures per
-                check (the whole frame and a close-up, which can show a face; a moment can be checked up to three
-                times), the same for "Alert in your words", before and after pictures for the package check, and for
-                Ask your question plus a text log (names you gave people included) of moments on every camera you can
-                see, indoor cameras and heard sounds included. Never sent: any picture from an indoor camera,
-                recordings, audio, face vectors. Without a key everything else works. Keys come from
-                console.anthropic.com.
+                {site.vision === "sol"
+                  ? "OpenAI checks outdoor pictures first. If it cannot answer, Anthropic (Claude) can receive the same pictures and text."
+                  : site.vision === "off" ? "Outdoor picture checks are off." : "Anthropic (Claude) checks outdoor pictures."}{" "}
+                Checks for alerts and people send a camera name or note, the detection, a frame and a close-up
+                that can show a face. A moment can be checked up to three times. "Alert in your words" sends the
+                same pictures and your phrase. The package check sends before and after pictures. Only Anthropic
+                receives Ask questions and a text log of moments on cameras you can see, indoor cameras and heard
+                sounds included, along with names you gave people. Never sent: any picture from an indoor camera,
+                recordings, audio or face vectors. Claude keys come from console.anthropic.com.
               </>
             }
           >
