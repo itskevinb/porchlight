@@ -654,7 +654,7 @@ if (key && describing.length && config.claude.maxPerHour > 0) {
     store: verdicts,
     maxPerHour: config.claude.maxPerHour,
     onVerdict: notifier ? notifier.onVerdict : undefined,
-  }).start();
+  }).start(solKey ? 500 : 1_000);
   if (solKey === null) console.error("[vision] Sol credential missing, using Claude");
   console.log(`verifier on ${solKey ? `with ${SOL}, fallback ` : ""}for ${modelsLine(config.cameras.filter((c) => c.describe), config.claude)} (max ${config.claude.maxPerHour}/h)`);
   const deliveryCams = config.cameras.filter((c) => c.deliveries && c.describe && c.record);

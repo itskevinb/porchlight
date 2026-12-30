@@ -123,7 +123,7 @@ export function createVerifier(o: VerifierOptions) {
     return undefined;
   }
 
-  async function verifyOne(m: Moment, cam: CameraConfig, prior?: Verdict): Promise<void> {
+  async function verifyOne(m: Moment, cam: CameraConfig, prior?: Verdict, idleSince?: number): Promise<void> {
     const id = m.id;
     const describer = forCamera(o.describer, cam);
     calls.push(now());
@@ -134,7 +134,7 @@ export function createVerifier(o: VerifierOptions) {
     try {
       input = await o.source.verifyInput(m);
       if (!input) throw new Error("no snapshot for this moment");
-      const res = await describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup, ...(input.approach ? { approach: input.approach } : {}) });
+      const res = await describer.describe({ label: input.label, score: input.score, cameraNote: cam.note ?? cam.name.toLowerCase(), frame: input.frame, closeup: input.closeup, ...(input.approach ? { approach: input.approach } : {}) }, idleSince);
       const status = statusOf(input.label, res);
       const checks = (recheck ? (prior.checks ?? 1) : 0) + 1;
       const verdict: Verdict = { status, checked: input.label, actual: res.actual, description: res.description.trim(), model: res.model ?? describer.model, at: now(), attempts, track: input.key, checks, ...otherKindOf(input.label, res) };
@@ -271,6 +271,11 @@ export function createVerifier(o: VerifierOptions) {
   const urgent = (m: Moment) => (m.severity === "alert" && cams.get(m.cameraId)?.notify ? 0 : 1);
   let budgetLogged = 0;
 
+  // Only a clean, empty scan bounds the poll delay for newly visible work.
+  // Queue time starts when we actually see a candidate, not at moment start.
+  let emptyScan: number | undefined;
+  let waitingSince = new Map<string, number>();
+
   /** One pass. Returns how many moments were checked. */
   async function tick(): Promise<number> {
     if (cams.size === 0) return 0;
@@ -278,6 +283,9 @@ export function createVerifier(o: VerifierOptions) {
     let done = 0;
     for (;;) {
       // listed again after every call, so a moment that started meanwhile can go next
+      const previousEmpty = emptyScan;
+      emptyScan = undefined;
+      const scan = performance.now();
       const moments = await o.source.list({ cameras: [...cams.values()], after: now() - (o.lookbackSeconds ?? 6 * 3600), limit: 500 });
       await catchUp(moments);
       const todo: { m: Moment; person?: { track: string; since: number; open: boolean } }[] = moments
@@ -299,7 +307,11 @@ export function createVerifier(o: VerifierOptions) {
       const rank = (j: (typeof todo)[number]) => (!j.person ? 0 : j.person.open ? 1 : 2);
       const since = (j: (typeof todo)[number]) => j.person?.since ?? j.m.start;
       todo.sort((a, b) => urgent(a.m) - urgent(b.m) || rank(a) - rank(b) || since(a) - since(b));
+      const observed = performance.now();
+      const key = (job: (typeof todo)[number]) => job.person ? trackVerdictId(job.person.track) : job.m.id;
+      waitingSince = new Map(todo.map(job => [key(job), waitingSince.get(key(job)) ?? observed]));
       if (!todo.length) {
+        if (!done) emptyScan = scan;
         metrics.verifierBudgetWaiting.set({}, 0);
         return done;
       }
@@ -313,12 +325,16 @@ export function createVerifier(o: VerifierOptions) {
       }
       metrics.verifierBudgetWaiting.set({}, 0);
       const { m, person } = todo[0];
+      const queue = Math.round(performance.now() - waitingSince.get(key(todo[0]))!);
+      log(`queue_ms=${queue} candidates=${todo.length} scan_ms=${Math.round(observed - scan)}`);
       if (person) {
         tried.add(trackVerdictId(person.track));
         await verifyPerson(m, cams.get(m.cameraId)!, person.track);
       } else {
         tried.add(m.id);
-        await verifyOne(m, cams.get(m.cameraId)!, verdictOf(m));
+        const prior = verdictOf(m);
+        const idleSince = !done && !prior && todo.length === 1 ? previousEmpty : undefined;
+        await verifyOne(m, cams.get(m.cameraId)!, prior, idleSince);
       }
       done++;
     }

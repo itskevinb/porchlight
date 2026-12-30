@@ -25,7 +25,7 @@ export interface DescribeInput {
 
 export interface Describer {
   model: string;
-  describe(input: DescribeInput): Promise<DescribeResult & { model?: string }>;
+  describe(input: DescribeInput, idleSince?: number): Promise<DescribeResult & { model?: string }>;
 }
 
 const LABEL: Record<string, string> = {
@@ -56,9 +56,9 @@ export function claudeDescriber(apiKey: string, model = "claude-haiku-5-5", thin
   const check = cameraVision(apiKey, model, solKey, thinking);
   return {
     model,
-    async describe(input) {
+    async describe(input, idleSince) {
       const text = prompt(input);
-      return check("verification", DescribeResult, [input.frame, input.closeup], text);
+      return check("verification", DescribeResult, [input.frame, input.closeup], text, idleSince);
     },
   };
 }

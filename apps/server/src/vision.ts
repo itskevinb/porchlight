@@ -1,6 +1,7 @@
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod/v4";
 import { metrics } from "./metrics.js";
+import { timedFetch, type Stages } from "./visiontiming.js";
 import Anthropic from "@anthropic-ai/sdk";
 
 export const SOL = "gpt-6.2-sol";
@@ -44,7 +45,11 @@ function failure(err: unknown, timeout: boolean) {
 }
 
 // Bound the entire attempt, including body reads. A late answer cannot reach a notification hook.
-async function attempt<T>(task: Task, provider: "sol" | "claude", ms: number, run: (signal: AbortSignal) => Promise<T>) {
+async function attempt<T>(task: Task, provider: "sol" | "claude", ms: number, run: (signal: AbortSignal, stages: Stages, elapsed: () => number) => Promise<T>) {
+  const started = performance.now();
+  const elapsed = () => Math.round(performance.now() - started);
+  const stages: Stages = {};
+  let result = "ok";
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout>;
   const deadline = new Promise<never>((_, reject) => {
@@ -54,7 +59,7 @@ async function attempt<T>(task: Task, provider: "sol" | "claude", ms: number, ru
     }, ms);
   });
   try {
-    const answer = await Promise.race([run(controller.signal), deadline]);
+    const answer = await Promise.race([run(controller.signal, stages, elapsed), deadline]);
     metrics.visionAttempts.inc({ task, provider, result: "ok" });
     return answer;
   } catch (err) {
@@ -62,6 +67,7 @@ async function attempt<T>(task: Task, provider: "sol" | "claude", ms: number, ru
     metrics.visionAttempts.inc({ task, provider, result: timeout ? "timeout" : "failed" });
     // SDK, validation and transport errors can contain headers, images or prompt text.
     const safe = failure(err, timeout);
+    result = safe.reason;
     const code = provider + " " + safe.reason;
     if (Date.now() - (lastWarning.get(code) ?? -Infinity) >= 60_000) {
       lastWarning.set(code, Date.now());
@@ -70,6 +76,7 @@ async function attempt<T>(task: Task, provider: "sol" | "claude", ms: number, ru
     throw safe;
   } finally {
     clearTimeout(timer!);
+    console.info("[vision-timing]", JSON.stringify({ task, provider, result, limit: ms, ...stages, total: elapsed() }));
   }
 }
 
@@ -90,7 +97,7 @@ export function cameraVision(apiKey: string, model: string, solKey: SolKey, thin
   const client = new Anthropic({ apiKey, maxRetries: 0, timeout: CLAUDE_MS, logLevel: "off" });
   let timeouts = 0, skipUntil = 0;
   return async function check<S extends z.ZodObject<{ description: z.ZodString }>>(
-    task: Task, schema: S, images: [Buffer, Buffer], text: string,
+    task: Task, schema: S, images: [Buffer, Buffer], text: string, idleSince?: number,
   ) {
     function validate(value: unknown) {
       const answer = schema.strict().parse(value) as z.output<S>;
@@ -103,31 +110,42 @@ export function cameraVision(apiKey: string, model: string, solKey: SolKey, thin
       metrics.visionAttempts.inc({ task, provider: "sol", result: "bypassed" });
     } else if (solKey) {
       try {
-        const answer = await attempt(task, "sol", packageCheck ? 15_000 : verification ? SOL_MS : 3500, async (signal) => {
+        // Spend only time saved by polling an idle verifier sooner. Keep 2.25 s
+        // for Claude out of the five seconds, and never extend a recovery probe.
+        const saved = idleSince === undefined || timeouts ? 0 :
+          Math.max(0, Math.min(250, Math.floor(750 - (performance.now() - idleSince))));
+        const answer = await attempt(task, "sol", packageCheck ? 15_000 : verification ? SOL_MS + saved : 3500, async (signal, stages, elapsed) => {
           const { $schema, ...json } = schema.toJSONSchema();
-          const response = await fetch("https://api.openai.com/v1/responses", {
+          const body = JSON.stringify({
+            model: SOL, store: false, service_tier: "default", reasoning: { effort: "low" }, max_output_tokens: 512,
+            input: [{ role: "user", content: [
+              ...images.map((b) => ({ type: "input_image", detail: "high", image_url: `data:image/jpeg;base64,${b.toString("base64")}` })),
+              { type: "input_text", text },
+            ] }],
+            text: { format: { type: "json_schema", name: task, strict: true, schema: json } },
+          });
+          stages.bytes = Buffer.byteLength(body);
+          stages.prepared = elapsed();
+          const response = await timedFetch("https://api.openai.com/v1/responses", {
             method: "POST", redirect: "error", signal,
             headers: { Authorization: `Bearer ${solKey}`, "Content-Type": "application/json" },
-            body: JSON.stringify({
-              model: SOL, store: false, service_tier: "default", reasoning: { effort: "low" }, max_output_tokens: 512,
-              input: [{ role: "user", content: [
-                ...images.map((b) => ({ type: "input_image", detail: "high", image_url: `data:image/jpeg;base64,${b.toString("base64")}` })),
-                { type: "input_text", text },
-              ] }],
-              text: { format: { type: "json_schema", name: task, strict: true, schema: json } },
-            }),
-          });
+            body,
+          }, stages, elapsed);
+          stages.headers = elapsed();
           if (!response.ok) {
             void response.body?.cancel().catch(() => {});
             throw new VisionFailure(false, "http_" + response.status);
           }
           const raw = await response.json();
+          stages.decoded = elapsed();
           if (raw.status === "incomplete") throw new VisionFailure(false, "incomplete");
           const messages = envelope.parse(raw).output.filter((item) => item.type === "message");
           if (messages.length !== 1) throw new VisionFailure(false);
           const content = messages[0].content[0];
           if (content.type === "refusal") throw new VisionFailure(false, "refusal");
-          return { ...validate(JSON.parse(content.text)), model: SOL };
+          const verdict = validate(JSON.parse(content.text));
+          stages.validated = elapsed();
+          return { ...verdict, model: SOL };
         });
         timeouts = 0;
         return answer;

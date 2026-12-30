@@ -359,3 +359,47 @@ it("two queued people pay for one hang and both get a verdict within five second
   expect(times).toEqual([3400, 4800]);
   expect(request).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+  // Poll delay, candidates, Sol reply, expected Sol budget, winning model.
+  [1000, 1, 2150, 2000, "sonnet"], // previous cadence
+  [500, 1, 2150, 2250, "gpt-6.2-sol"],
+  [650, 1, 2150, 2100, "sonnet"],
+  [500, 1, Infinity, 2250, "sonnet"],
+  [500, 2, Infinity, 2000, "sonnet"],
+] as const)("bounds idle credit after %i ms with %i waiting and %i ms Sol", async (poll, count, reply, limit, winner) => {
+  vi.useFakeTimers();
+  const moments: ReturnType<typeof moment>[] = [];
+  const source = memorySource(moments);
+  const store = new VerdictStore(null);
+  const onVerdict = vi.fn(async () => {});
+  const log = vi.fn();
+  const v = createVerifier({ cameras: config.cameras, source, store, maxPerHour: 10, onVerdict, log,
+    describer: claudeDescriber("fake", "sonnet", "adaptive", "fake-sol") });
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  request.mockImplementation(() => new Promise(resolve => {
+    if (Number.isFinite(reply)) setTimeout(() => resolve(sol(positive)), reply);
+  }));
+  parse.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(fallback(positive)), 1400)));
+  await v.tick();
+  const start = Date.now() / 1000;
+  for (let i = 0; i < count; ++i) moments.push(moment({ id: String(i), cameraId: "porch", start, end: start, eventIds: [String(i)] }));
+  await vi.advanceTimersByTimeAsync(poll);
+  const tick = v.tick();
+  await vi.advanceTimersByTimeAsync(Math.min(reply, limit) - 1);
+  expect(parse).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(parse).toHaveBeenCalledTimes(winner === "sonnet" ? 1 : 0);
+  await vi.advanceTimersByTimeAsync(1400 * count);
+  expect(await tick).toBe(count);
+  expect(store.get("0")?.model).toBe(winner);
+  expect(onVerdict).toHaveBeenCalledTimes(count);
+  expect(request).toHaveBeenCalledTimes(1);
+  if (count === 2) {
+    expect(parse).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("queue_ms=3400"));
+  }
+  const timing = JSON.parse(info.mock.calls[0][1]);
+  expect(timing).toMatchObject({ provider: "sol", limit, total: Math.min(reply, limit) });
+  expect(JSON.stringify(info.mock.calls)).not.toMatch(/fake|jpeg|private|person walks|sonnet/i);
+});
