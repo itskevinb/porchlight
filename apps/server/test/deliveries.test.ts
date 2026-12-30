@@ -31,13 +31,14 @@ function setup(moments: Moment[], answer: DeliveryJudge["judge"], frames = true,
   const asked: number[] = [];
   const sent: string[] = [];
   const source = { list: async () => moments } as unknown as MomentSource;
+  let now = NOW;
   const checker = createDeliveryChecker({
-    cameras, source, verdicts, store, maxPerHour: 10, now: () => NOW, log: () => {},
+    cameras, source, verdicts, store, maxPerHour: 10, now: () => now, log: () => {},
     judge: { model: "test", judge: answer },
     frameAt: async (_c, t) => (asked.push(t), frames ? Buffer.from(`jpeg@${t}`) : null),
     onDelivery: async (m, _c, d) => void sent.push(`${m.id}:${d.left}`),
   });
-  return { checker, store, verdicts, dir, asked, sent };
+  return { checker, store, verdicts, dir, asked, sent, advance: () => { now += 10; } };
 }
 
 describe("delivery checker", () => {
@@ -79,7 +80,7 @@ describe("delivery checker", () => {
     expect(await s.checker.tick()).toBe(0); // done once
   });
 
-  it("skips hushed visits, notes missing recordings, and retries transient errors", async () => {
+  it("skips hushed visits and retries transient errors", async () => {
     let calls = 0;
     const s = setup([moment()], async () => {
       calls++;
@@ -95,10 +96,49 @@ describe("delivery checker", () => {
     const h = setup([moment()], async () => ({ left: true, taken: false, description: "" }));
     h.verdicts.set("m1", { status: "hushed", checked: "person", actual: "object_or_decoration", description: "", model: "m", at: NOW });
     expect(await h.checker.tick()).toBe(0);
+  });
 
-    const nf = setup([moment()], async () => ({ left: true, taken: false, description: "" }), false);
-    await nf.checker.tick();
-    expect(nf.store.get("m1")?.status).toBe("no_frames");
+  it("stops after three failed frame pairs without judging, notifying or reopening old skips", async () => {
+    let calls = 0;
+    const s = setup([moment()], async () => (calls++, { left: true, taken: false, description: "" }), false);
+    for (let i = 1; i <= 3; i++) {
+      expect(await s.checker.tick()).toBe(1);
+      expect(s.store.get("m1")).toMatchObject({ status: i < 3 ? "failed" : "no_frames", attempts: i,
+        description: "before: extraction failed, after: extraction failed" });
+      expect(await s.checker.tick()).toBe(0);
+      s.advance();
+    }
+    expect(await s.checker.tick()).toBe(0);
+    s.store.set("m1", { ...s.store.get("m1")!, attempts: 1 }); // legacy no_frames
+    expect(await s.checker.tick()).toBe(0);
+    expect(calls).toBe(0);
+    expect(s.sent).toEqual([]);
+  });
+
+  it("rechecks a late segment on a later pass with exactly one judgment and push", async () => {
+    const s = setup([moment()], async () => { throw Error("unused"); });
+    let now = NOW, judged = 0, sent = 0;
+    const checker = createDeliveryChecker({
+      cameras: [porch], source: { list: async () => [moment()] } as unknown as MomentSource,
+      verdicts: s.verdicts, store: s.store, maxPerHour: 1, now: () => now, log: () => {},
+      judge: { model: "test", judge: async ({ before, after }) => {
+        judged++;
+        expect(before.toString()).toBe(String(NOW - 125));
+        expect(after.toString()).toBe(String(NOW - 50));
+        return { left: true, taken: false, description: "" };
+      } },
+      frameAt: async (_cam, t) => t === NOW - 50 && now === NOW ? "missing" : Buffer.from(String(t)),
+      onDelivery: async () => { sent++; },
+    });
+    await checker.tick();
+    expect(s.store.get("m1")).toMatchObject({ status: "failed", description: "before: ok, after: segment missing" });
+    expect([judged, sent]).toEqual([0, 0]);
+    now += 10;
+    await checker.tick();
+    expect(s.store.get("m1")).toMatchObject({ status: "done", attempts: 2 });
+    now += 10;
+    expect(await checker.tick()).toBe(0);
+    expect([judged, sent]).toEqual([1, 1]);
   });
 
   it("a frame grab that throws is a failed try, not a pass that stops for 6 h (CORE-15)", async () => {

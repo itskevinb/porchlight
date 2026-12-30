@@ -210,6 +210,7 @@ export class DeliveryStore {
   }
 }
 
+type Frame = Buffer | null | "missing";
 const MAX_ATTEMPTS = 3;
 /** Stay frames: at most this many a pass (each is an ffmpeg run on the recording, beside the clip queue). */
 const STAY_PER_PASS = 3;
@@ -232,7 +233,7 @@ export function createDeliveryChecker(o: {
   verdicts: VerdictStore;
   store: DeliveryStore;
   judge: ByCamera<DeliveryJudge>; // per camera: claudemodel.ts
-  frameAt: (camera: CameraConfig, t: number) => Promise<Buffer | null>;
+  frameAt: (camera: CameraConfig, t: number) => Promise<Frame>;
   /** Package pictures' frames: never delay anything else ("busy" = try next pass; clips.ts frameWhenIdle). Default frameAt. */
   stayFrameAt?: (camera: CameraConfig, t: number) => Promise<Buffer | null | "busy">;
   maxPerHour: number;
@@ -272,7 +273,7 @@ export function createDeliveryChecker(o: {
     const prior = o.store.get(m.id);
     const attempts = (prior?.attempts ?? 0) + 1;
     const base = { at: now(), model: forCamera(o.judge, cam).model, attempts, camera: cam.id, end: m.end! };
-    let before: Buffer | null, after: Buffer | null;
+    let before: Frame, after: Frame;
     try {
       [before, after] = [await o.frameAt(cam, m.start - 5), await o.frameAt(cam, m.end! + 10)];
     } catch (err) {
@@ -283,9 +284,15 @@ export function createDeliveryChecker(o: {
       log(`${cam.id} ${m.id}: couldn't get the frames: ${msg}`);
       return;
     }
-    if (!before || !after) {
-      o.store.set(m.id, { ...base, status: "no_frames", left: false, taken: false, description: "" });
-      log(`${cam.id} ${m.id}: no recording around the visit`);
+    if (!Buffer.isBuffer(before) || !Buffer.isBuffer(after)) {
+      // The recorder publishes a segment only once closed. Retry on later passes, never reopening
+      // historical no_frames decisions. Neither the model budget nor a notification is used here.
+      const reason = (f: Frame) => f === "missing" ? "segment missing" : f ? "ok" : "extraction failed";
+      const description = `before: ${reason(before)}, after: ${reason(after)}`;
+      const retry = attempts < MAX_ATTEMPTS;
+      o.store.set(m.id, { ...base, status: retry ? "failed" : "no_frames", left: false, taken: false, description,
+        retryAt: retry ? now() + 10 : undefined });
+      log(`${cam.id} ${m.id}: ${description} (${retry ? "retrying" : "no_frames"})`);
       return;
     }
     while (calls.length && calls[0] < now() - 3600) calls.shift();
@@ -373,7 +380,7 @@ export function createDeliveryChecker(o: {
     const cut = o.stayFrameAt ?? o.frameAt;
     for (const { p, at, cam } of slots.slice(0, STAY_PER_PASS)) {
       if (checking) break; // a delivery check started meanwhile: the rest next pass, untouched
-      let jpg: Buffer | null | "busy" = null;
+      let jpg: Frame | "busy" = null;
       try {
         jpg = await cut(cam, at);
         if (jpg === "busy") break; // a clip or a delivery check is cutting: this slot next pass, untouched
@@ -383,7 +390,7 @@ export function createDeliveryChecker(o: {
         log(`${cam.id} ${p.id}: package picture failed: ${err instanceof Error ? err.message : err}`);
         continue;
       }
-      if (!jpg) {
+      if (!jpg || jpg === "missing") {
         stayTried.add(`${p.id}:${at}`);
         metrics.packageFrames.inc({ result: "no_recording" });
         continue;
@@ -470,8 +477,8 @@ export function createDeliveryChecker(o: {
     const t = now();
     const rec = (result: "there" | "gone" | "failed", note: string, attempts = tries + 1, retryAt?: number) =>
       o.packages!.setReminder(p.id, { day, at: t, result, retryAt, attempts, pushed: false, note: note.slice(0, 200) });
-    let before: Buffer | null = null;
-    let current: Buffer | null = null;
+    let before: Frame = null;
+    let current: Frame = null;
     try {
       const m = await o.source.get(p.id);
       before = (m && o.store.afterFrame(p.id, m.start)) || (await o.frameAt(cam, p.since + 10));
@@ -480,7 +487,7 @@ export function createDeliveryChecker(o: {
       rec("failed", `frames: ${err instanceof Error ? err.message : err}`);
       return;
     }
-    if (!before || !current) {
+    if (!Buffer.isBuffer(before) || !Buffer.isBuffer(current)) {
       rec("failed", "no recording to compare");
       log(`${cam.id} ${p.id}: package reminder: no recording to compare`);
       return;

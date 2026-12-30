@@ -115,7 +115,7 @@ export async function frameWhenIdle(recDir: string, t: number, camera = path.bas
   if (!seg) return null;
   idleRunning = true;
   try {
-    return await cutFrame(path.join(recDir, seg.rel), t - seg.start, masksOf(camera), 8_000);
+    return await cutFrame(path.join(recDir, seg.rel), t - seg.start, masksOf(camera), seg.duration, 8_000);
   } finally {
     idleRunning = false;
   }
@@ -123,30 +123,48 @@ export async function frameWhenIdle(recDir: string, t: number, camera = path.bas
 
 /** One JPEG from the recording at wall-clock time t (the segment holding it, seeked inside), the camera's privacy
  * areas black. `camera` defaults to the recording folder's name (recordings live in <recordingsDir>/<camera>). */
-export function frameAt(recDir: string, t: number, camera = path.basename(recDir)): Promise<Buffer | null> {
+export async function frameAt(recDir: string, t: number, camera = path.basename(recDir)): Promise<Buffer | null> {
+  const frame = await recordingFrame(recDir, t, camera);
+  return frame === "missing" ? null : frame;
+}
+
+/** Delivery checks distinguish a segment not listed yet from a listed segment that failed to decode or mask. */
+export function recordingFrame(recDir: string, t: number, camera: string): Promise<Buffer | null | "missing"> {
   const seg = listSegments(recDir, t - 15, t + 1).find((s) => s.start <= t && t < s.start + s.duration);
-  if (!seg) return Promise.resolve(null);
+  if (!seg) return Promise.resolve("missing");
   const polys = masksOf(camera);
   const file = path.join(recDir, seg.rel);
-  return serial(() => cutFrame(file, t - seg.start, polys, 20_000));
+  return serial(() => cutFrame(file, t - seg.start, polys, seg.duration, 20_000));
 }
 
 /** One JPEG `at` seconds into a segment, privacy areas black; null when it can't be cut. */
-async function cutFrame(file: string, at: number, polys: ReturnType<typeof masksOf>, timeout: number): Promise<Buffer | null> {
+async function cutFrame(file: string, at: number, polys: ReturnType<typeof masksOf>, duration: number, timeout: number): Promise<Buffer | null> {
   let mask: string[] = [];
   if (polys.length) {
     const pam = await maskFile(file, polys).catch(() => null);
     if (!pam) return null; // no picture rather than an unmasked one
     // full-range out: the JPEG encoder refuses the limited-range picture the overlay gives on some cameras (porch)
-    mask = ["-i", pam.file, "-filter_complex", `[0:v]scale=${pam.w}:${pam.h}[s];[s][1:v]overlay=eof_action=repeat,format=yuvj420p[v]`, "-map", "[v]"];
+    mask = ["-i", pam.file, "-filter_complex_threads", "1", "-filter_complex", `[0:v]scale=${pam.w}:${pam.h}[s];[s][1:v]overlay=eof_action=repeat,format=yuvj420p[v]`, "-map", "[v]"];
   }
-  const args = ["-v", "error", "-threads", "2", "-filter_threads", "1", "-ss", String(Math.max(0, at)), "-i", file, ...mask,
-    "-threads", "1", "-frames:v", "1", "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "-"];
-  return new Promise<Buffer | null>((resolve) => {
-    execFile("ffmpeg", args, { timeout, encoding: "buffer", maxBuffer: 8 << 20 }, (err, stdout) => {
-      resolve(err || !stdout.length ? null : stdout);
+  // Input seeking in MPEG-TS can skip to the next keyframe, leaving no picture in the final GOP.
+  // Decode from the start of this short segment and seek on the output, including for masked frames.
+  const deadline = performance.now() + timeout;
+  function grab(offset: number): Promise<Buffer | null> {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) return Promise.resolve(null);
+    const args = ["-v", "error", "-threads", "2", "-filter_threads", "1", "-i", file, ...mask,
+      "-ss", String(offset), "-threads", "1", "-frames:v", "1", "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "-"];
+    return new Promise((resolve) => {
+      execFile("ffmpeg", args, { timeout: remaining, encoding: "buffer", maxBuffer: 8 << 20 }, (err, stdout) => {
+        resolve(err || !stdout.length ? null : stdout);
+      });
     });
-  });
+  }
+  const frame = await grab(at);
+  // Duration is inferred from whole-second filenames. The last PTS can fall just short of the target.
+  // Stay in this file, with the same mask and time budget. Never substitute across a recording gap.
+  if (!frame && at >= 0.25 && duration - at <= 1) return grab(at - 0.25);
+  return frame;
 }
 
 /** The recording's picture size (its first video stream), so the mask is drawn at exactly that size. */

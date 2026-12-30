@@ -184,7 +184,7 @@ describe("privacy masks in clips", () => {
   it("masks frames grabbed from the recording (delivery check), by the recording folder's camera", async () => {
     clips.setClipMasks((cam) => (cam === "back_yard" ? [WINDOW] : []));
     expect((await clips.frameAt(rec, H + 23))?.toString()).toBe("JPEGDATA");
-    expect(calls()[0]).toMatch(/-ss 3 -i \S+00-20\.ts -i \S+mask-[0-9a-f]{10}-64x36\.pam -filter_complex \[0:v\]scale=64:36\[s\];\[s\]\[1:v\]overlay=eof_action=repeat,format=yuvj420p\[v\] -map \[v\] -threads 1 -frames:v 1 /);
+    expect(calls()[0]).toMatch(/-i \S+00-20\.ts -i \S+mask-[0-9a-f]{10}-64x36\.pam -filter_complex_threads 1 -filter_complex \[0:v\]scale=64:36\[s\];\[s\]\[1:v\]overlay=eof_action=repeat,format=yuvj420p\[v\] -map \[v\] -ss 3 -threads 1 -frames:v 1 /);
     expect((await clips.frameAt(rec, H + 23, "front_porch"))?.toString()).toBe("JPEGDATA");
     expect(calls()[1]).not.toMatch(/overlay/);
   });
@@ -235,9 +235,9 @@ describe("dropClips", () => {
 describe("frameAt", () => {
   it("grabs one JPEG from the segment holding the time, seeked inside it", async () => {
     expect((await clips.frameAt(rec, H + 23))?.toString()).toBe("JPEGDATA");
-    expect(calls()[0]).toMatch(/-ss 3 -i \S+00-20\.ts /);
+    expect(calls()[0]).toMatch(/-i \S+00-20\.ts -ss 3 /);
     // thread pools capped: ffmpeg would size them from the CPU count (~23-31 threads) against the unit's TasksMax=64
-    expect(calls()[0]).toMatch(/^ARGS -v error -threads 2 -filter_threads 1 -ss 3 -i \S+ -threads 1 -frames:v 1 /);
+    expect(calls()[0]).toMatch(/^ARGS -v error -threads 2 -filter_threads 1 -i \S+ -ss 3 -threads 1 -frames:v 1 /);
     expect(await clips.frameAt(rec, H + 7200)).toBeNull();
   });
 });
@@ -251,7 +251,7 @@ describe("frameWhenIdle (package pictures: never in front of a clip or a deliver
     const before = calls().length;
     expect((await clips.frameWhenIdle(rec, H + 23))?.toString()).toBe("JPEGDATA");
     expect(calls().length).toBe(before + 1);
-    expect(calls().at(-1)).toMatch(/-ss 3 -i \S+00-20\.ts /);
+    expect(calls().at(-1)).toMatch(/-i \S+00-20\.ts -ss 3 /);
     expect(await clips.frameWhenIdle(rec, H + 7200)).toBeNull(); // nothing recorded then
   });
 

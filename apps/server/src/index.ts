@@ -32,7 +32,7 @@ import { createFeedback, FeedbackStore } from "./feedback.js";
 import { createSuggestions, SuggestionStore } from "./suggest.js";
 import { claudeDeliveryJudge, createDeliveryChecker, DeliveryStore, STAY_KEEP_AFTER_DAYS, stayStop } from "./deliveries.js";
 import { PackageTracker } from "./packages.js";
-import { cutClip, frameAt, frameWhenIdle, setClipMasks } from "./clips.js";
+import { cutClip, recordingFrame, frameWhenIdle, setClipMasks } from "./clips.js";
 import { privacyPolygons } from "./privacy.js";
 import { offsiteFromConfig, OffsiteStore, offStatus, type Offsite, type OffsiteStatus } from "./offsite.js";
 import { StarStore } from "./stars.js";
@@ -665,7 +665,7 @@ if (key && describing.length && config.claude.maxPerHour > 0) {
       verdicts,
       store: deliveries,
       judge: perCamera(config.claude, (model) => claudeDeliveryJudge(key, model, solKey)),
-      frameAt: (cam, t) => frameAt(path.join(config.recordingsDir, cam.id), t),
+      frameAt: (cam, t) => recordingFrame(path.join(config.recordingsDir, cam.id), t, cam.id),
       // package pictures never wait in front of a clip or a delivery check: only when nothing else is cutting
       stayFrameAt: (cam, t) => frameWhenIdle(path.join(config.recordingsDir, cam.id), t),
       maxPerHour: 30,
