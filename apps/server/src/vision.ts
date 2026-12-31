@@ -1,3 +1,4 @@
+import { cameraPrompt, evidenceRule } from "./camera-prompt.js";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod/v4";
 import { metrics } from "./metrics.js";
@@ -6,10 +7,19 @@ import Anthropic from "@anthropic-ai/sdk";
 
 export const SOL = "gpt-6.2-sol";
 const SOL_MS = 2000; // 32/35 matched shadow checks finished within 2 s. Never send a speculative second request.
-const CLAUDE_MS = 60_000; // Same bound with or without Sol, including one quick retry.
+const CLAUDE_MS = 60_000; // Claude alone or after Sol-first, including one quick retry.
+const RECOVERY_MS = 20_000; // Only after the configured backup failed on this check.
 type Task = "verification" | "match" | "delivery" | "reminder";
 // undefined = Claude only, null = Sol configured but unavailable.
-export type SolKey = string | null | undefined;
+// A bare key retains the original Sol-first route. Never infer consent from a credential.
+export type SolKey = string | { fallback: string } | null | undefined;
+
+export function solRoute(mode: "claude" | "claude-with-sol" | "sol", read: () => string | null): SolKey {
+  if (mode === "claude") return undefined;
+  const key = read();
+  if (!key) return null;
+  return mode === "sol" ? key : { fallback: key };
+}
 
 class VisionFailure extends Error {
   constructor(readonly transient: boolean, readonly reason = "invalid", readonly retrySeconds = 0) {
@@ -95,7 +105,7 @@ const envelope = z.object({
 
 export function cameraVision(apiKey: string, model: string, solKey: SolKey, thinking: "adaptive" | "disabled" = "adaptive") {
   const client = new Anthropic({ apiKey, maxRetries: 0, timeout: CLAUDE_MS, logLevel: "off" });
-  let timeouts = 0, skipUntil = 0;
+  let timeouts = 0, skipUntil = 0, claudeProbeAt = 0;
   return async function check<S extends z.ZodObject<{ description: z.ZodString }>>(
     task: Task, schema: S, images: [Buffer, Buffer], text: string, idleSince?: number,
   ) {
@@ -106,47 +116,56 @@ export function cameraVision(apiKey: string, model: string, solKey: SolKey, thin
     }
     const packageCheck = task === "delivery" || task === "reminder";
     const verification = task === "verification";
-    if (solKey && verification && Date.now() < skipUntil) {
-      metrics.visionAttempts.inc({ task, provider: "sol", result: "bypassed" });
-    } else if (solKey) {
-      try {
-        // Spend only time saved by polling an idle verifier sooner. Keep 2.25 s
-        // for Claude out of the five seconds, and never extend a recovery probe.
-        const saved = idleSince === undefined || timeouts ? 0 :
-          Math.max(0, Math.min(250, Math.floor(750 - (performance.now() - idleSince))));
-        const answer = await attempt(task, "sol", packageCheck ? 15_000 : verification ? SOL_MS + saved : 3500, async (signal, stages, elapsed) => {
-          const { $schema, ...json } = schema.toJSONSchema();
-          const body = JSON.stringify({
-            model: SOL, store: false, service_tier: "default", reasoning: { effort: "low" }, max_output_tokens: 512,
-            input: [{ role: "user", content: [
-              ...images.map((b) => ({ type: "input_image", detail: "high", image_url: `data:image/jpeg;base64,${b.toString("base64")}` })),
-              { type: "input_text", text },
-            ] }],
-            text: { format: { type: "json_schema", name: task, strict: true, schema: json } },
-          });
-          stages.bytes = Buffer.byteLength(body);
-          stages.prepared = elapsed();
-          const response = await timedFetch("https://api.openai.com/v1/responses", {
-            method: "POST", redirect: "error", signal,
-            headers: { Authorization: `Bearer ${solKey}`, "Content-Type": "application/json" },
-            body,
-          }, stages, elapsed);
-          stages.headers = elapsed();
-          if (!response.ok) {
-            void response.body?.cancel().catch(() => {});
-            throw new VisionFailure(false, "http_" + response.status);
-          }
-          const raw = await response.json();
-          stages.decoded = elapsed();
-          if (raw.status === "incomplete") throw new VisionFailure(false, "incomplete");
-          const messages = envelope.parse(raw).output.filter((item) => item.type === "message");
-          if (messages.length !== 1) throw new VisionFailure(false);
-          const content = messages[0].content[0];
-          if (content.type === "refusal") throw new VisionFailure(false, "refusal");
-          const verdict = validate(JSON.parse(content.text));
-          stages.validated = elapsed();
-          return { ...verdict, model: SOL };
+    const backup = solKey && typeof solKey === "object" ? solKey.fallback : undefined;
+    // Preserve Claude's full presence window. Bound the serial queue only with a configured backup.
+    const claudeLimit = !backup ? CLAUDE_MS : verification ? 5000 : packageCheck ? 15_000 : 10_000;
+    const askSol = async (key: string) => {
+      // Spend only time saved by polling an idle verifier sooner. Keep 2.25 s
+      // for Claude out of the five seconds, and never extend a recovery probe.
+      const saved = typeof solKey !== "string" || idleSince === undefined || timeouts ? 0 :
+        Math.max(0, Math.min(250, Math.floor(750 - (performance.now() - idleSince))));
+      const limit = packageCheck ? 15_000 : backup ? 8000 : verification ? SOL_MS + saved : 3500;
+      return attempt(task, "sol", limit, async (signal, stages, elapsed) => {
+        const { $schema, ...json } = schema.toJSONSchema();
+        const body = JSON.stringify({
+          instructions: evidenceRule, model: SOL, store: false, service_tier: "default", reasoning: { effort: "low" }, max_output_tokens: 512,
+          input: [{ role: "user", content: [
+            ...images.map((b) => ({ type: "input_image", detail: "high", image_url: `data:image/jpeg;base64,${b.toString("base64")}` })),
+            { type: "input_text", text },
+          ] }],
+          text: { format: { type: "json_schema", name: task, strict: true, schema: json } },
         });
+        stages.bytes = Buffer.byteLength(body);
+        stages.prepared = elapsed();
+        const response = await timedFetch("https://api.openai.com/v1/responses", {
+          method: "POST", redirect: "error", signal,
+          headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+          body,
+        }, stages, elapsed);
+        stages.headers = elapsed();
+        if (!response.ok) {
+          void response.body?.cancel().catch(() => {});
+          throw new VisionFailure(false, "http_" + response.status);
+        }
+        const raw = await response.json();
+        stages.decoded = elapsed();
+        if (raw.status === "incomplete") throw new VisionFailure(false, "incomplete");
+        const messages = envelope.parse(raw).output.filter((item) => item.type === "message");
+        if (messages.length !== 1) throw new VisionFailure(false);
+        const content = messages[0].content[0];
+        if (content.type === "refusal") throw new VisionFailure(false, "refusal");
+        const verdict = validate(JSON.parse(content.text));
+        stages.validated = elapsed();
+        return { ...verdict, model: SOL };
+      });
+    };
+    const trySolFirst = async (key: string) => {
+      if (verification && Date.now() < skipUntil) {
+        metrics.visionAttempts.inc({ task, provider: "sol", result: "bypassed" });
+        return;
+      }
+      try {
+        const answer = await askSol(key);
         timeouts = 0;
         return answer;
       } catch (err) {
@@ -154,12 +173,17 @@ export function cameraVision(apiKey: string, model: string, solKey: SolKey, thin
         timeouts = err instanceof VisionFailure && err.reason === "timeout" ? timeouts + 1 : 0;
         if (verification && timeouts) skipUntil = Date.now() + (timeouts === 1 ? 15_000 : 120_000);
       }
+    };
+    if (typeof solKey === "string" && solKey) {
+      const answer = await trySolFirst(solKey);
+      if (answer) return answer;
     } else if (solKey === null) {
       metrics.visionAttempts.inc({ task, provider: "sol", result: "unavailable" });
     }
     const askClaude = (ms: number) => attempt(task, "claude", ms, async (signal) => {
       const response = await client.messages.parse({
         model,
+        system: cameraPrompt(task),
         max_tokens: task === "delivery" || task === "reminder" ? 1024 : 2048,
         output_config: { effort: "low", format: zodOutputFormat(schema) },
         ...(thinking === "disabled" ? { thinking: { type: "disabled" as const } } : {}),
@@ -174,18 +198,52 @@ export function cameraVision(apiKey: string, model: string, solKey: SolKey, thin
       if (response.stop_reason !== "end_turn") throw new VisionFailure(false, response.stop_reason === "refusal" ? "refusal" : "incomplete");
       return { ...validate(response.parsed_output), model };
     });
-    // One short retry inside this check, without resending to Sol or waiting out a provider cooldown
-    // in the serial queue. Further failures go back to the normal persisted retry schedule.
-    const started = Date.now();
+    let retried = false;
+    const checkClaude = async (limit: number) => {
+      // One short retry inside this check, without resending to Sol or waiting out a provider cooldown
+      // in the serial queue. Further failures go back to the normal persisted retry schedule.
+      const started = Date.now();
+      try {
+        return await askClaude(limit);
+      } catch (err) {
+        if (!(err instanceof VisionFailure && err.transient && !err.retrySeconds &&
+          (err.reason === "transport" || err.reason.startsWith("http_5"))) || Date.now() - started > 2000) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const remaining = limit - (Date.now() - started);
+        if (remaining <= 0) throw new VisionFailure(true, "timeout");
+        retried = true;
+        return askClaude(remaining);
+      }
+    };
+    // Only a timeout followed by a working backup opens this per-model circuit.
+    // Never bypass the last provider. If Sol also breaks, probe Claude immediately.
+    if (backup && verification && performance.now() < claudeProbeAt) {
+      try {
+        const answer = await askSol(backup);
+        metrics.visionAttempts.inc({ task, provider: "claude", result: "bypassed" });
+        return answer;
+      } catch {
+        claudeProbeAt = 0;
+        return checkClaude(RECOVERY_MS);
+      }
+    }
     try {
-      return await askClaude(CLAUDE_MS);
+      return await checkClaude(claudeLimit);
     } catch (err) {
-      if (!(err instanceof VisionFailure && err.transient && !err.retrySeconds &&
-        (err.reason === "transport" || err.reason.startsWith("http_5"))) || Date.now() - started > 2000) throw err;
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      const remaining = CLAUDE_MS - (Date.now() - started);
-      if (remaining <= 0) throw new VisionFailure(true, "timeout");
-      return askClaude(remaining);
+      // A refusal, bad request or invalid output is not permission to share pictures.
+      // If both fail, preserve Claude's transient classification and Retry-After.
+      if (!backup || !(err instanceof VisionFailure && err.transient)) throw err;
+      try {
+        const answer = await askSol(backup);
+        if (verification && err.reason === "timeout") claudeProbeAt = performance.now() + 15_000;
+        return answer;
+      } catch {
+        // A short primary deadline assumes Sol can answer. If it cannot, give the
+        // same inputs one longer Claude attempt using the unused retry slot.
+        // Do not retry throttling, override Retry-After or send to Sol again.
+        if (err.reason === "timeout" && !retried) return askClaude(RECOVERY_MS);
+        throw err;
+      }
     }
   };
 }

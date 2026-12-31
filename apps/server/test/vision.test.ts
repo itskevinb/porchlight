@@ -1,3 +1,7 @@
+import { createNotifier } from "../src/notifier.js";
+import { solRoute, type SolKey } from "../src/vision.js";
+import { cameraPrompt, evidenceRule } from "../src/camera-prompt.js";
+import { reminderPrompt } from "../src/packages.js";
 import { createDoorbell } from "../src/doorbell.js";
 import { createHomeAssistant } from "../src/homeassistant.js";
 import { createPresence } from "../src/presence.js";
@@ -28,6 +32,7 @@ const fallback = (parsed_output: unknown) => ({ stop_reason: "end_turn", parsed_
 const request = vi.fn();
 const parse = vi.fn();
 const describe = () => claudeDescriber("fake-claude", "sonnet", "adaptive", "fake-sol").describe(input);
+const backup = { fallback: "fake-sol" };
 const cameras = ["porch", "yard"].map((id) => ({ id, name: id, live: { tile: id, full: id }, describe: true }));
 const config = parseConfig({ cameras, visionPrimary: "sol", claude: { model: "sonnet", cameras: { yard: "haiku" } } });
 
@@ -110,7 +115,7 @@ it("falls back exactly once for HTTP errors, invalid envelopes, refusals and non
   expect(parse).toHaveBeenCalledTimes(invalid.length);
 });
 
-function verifier(solKey: string | null | undefined = "fake-sol", clock = () => 1800000000) {
+function verifier(solKey: SolKey = "fake-sol", clock = () => 1800000000) {
   const now = 1800000000;
   const source = memorySource([moment({ id: "a", cameraId: "porch", start: now - 40, end: now - 10, severity: "alert", objects: ["person"], eventIds: ["ev-a"] })]);
   const store = new VerdictStore(null);
@@ -198,14 +203,19 @@ it.each([
   if (!key) expect(request).not.toHaveBeenCalled();
 });
 
-it.each([
-  // Claude call time, queue delay, whether five seconds elapse before the hush.
-  [1500, 0, false], [1800, 0, false], [2200, 0, false], [1800, 1000, false], [2200, 1000, true],
-])("a hanging Sol, %i ms Claude hush and %i ms queue preserve the HA and bell policy", async (delay, queue, unchecked) => {
+// Compare primary delays against Claude alone and the previous Sol-first path.
+const gateCases: [SolKey, number, number, boolean][] = [
+  ["fake-sol", 1500, 0, false], ["fake-sol", 1800, 0, false], ["fake-sol", 2200, 0, false],
+  ["fake-sol", 1800, 1000, false], ["fake-sol", 2200, 1000, true],
+];
+for (const route of ["", backup]) {
+  gateCases.push([route, 2200, 1000, false], [route, 3900, 1000, false], [route, 4100, 1000, true]);
+}
+it.each(gateCases)("route %j, %i ms Claude hush and %i ms queue preserve the HA and bell policy", async (route, delay, queue, unchecked) => {
     vi.useFakeTimers();
     request.mockReturnValue(new Promise(() => {}));
     parse.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(fallback(negative)), delay)));
-    const { v, store } = verifier();
+    const { v, store } = verifier(route);
     let now = 1_795_000_000;
     const porch = camera("front_porch", "Front porch", { detect: { stream: "porch_cam" }, describe: true, onlyInZones: [], alerts: { labels: ["person"] } } as Partial<CameraConfig>);
     const track = { id: "skeleton", camera: "front_porch", label: "person", start: now, end: null, score: 0.7, box: [0, 0, 1, 1] as [number, number, number, number], zones: [] };
@@ -240,7 +250,7 @@ it.each([
     await verdict;
     bell.stop();
     expect(store.get("a")?.status).toBe("hushed");
-    // The existing no_answer policy still applies when even the shortened route exceeds 5 s.
+    expect(request).toHaveBeenCalledTimes(route === "fake-sol" ? 1 : 0);
     expect(sent.filter((x) => x.topic.endsWith("/person")).map((x) => x.payload)).toEqual(unchecked ? ["OFF", "ON", "OFF"] : ["OFF"]);
     expect(ring).toHaveBeenCalledTimes(unchecked ? 1 : 0);
 });
@@ -340,10 +350,14 @@ it("recovers from 45 seconds of throttling without immediately retrying a Retry-
   expect(onVerdict).toHaveBeenCalledTimes(1);
 });
 
-it("two queued people pay for one hang and both get a verdict within five seconds at 1.4 s per Claude call", async () => {
+it.each([
+  { route: undefined, times: [1400, 2800], calls: 0 },
+  { route: backup, times: [1400, 2800], calls: 0 },
+  { route: "fake-sol", times: [3400, 4800], calls: 1 },
+])("two queued people with a hanging Sol and 1.4 s Claude calls on $route", async ({ route: key, times: expected, calls }) => {
   vi.useFakeTimers();
   const start = Date.now();
-  const route = claudeDescriber("fake", "sonnet", "adaptive", "fake-sol");
+  const route = claudeDescriber("fake", "sonnet", "adaptive", key);
   request.mockReturnValue(new Promise(() => {}));
   parse.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(fallback(negative)), 1400)));
   const times: number[] = [];
@@ -356,8 +370,8 @@ it("two queued people pay for one hang and both get a verdict within five second
   const checks = run();
   await vi.advanceTimersByTimeAsync(5000);
   await checks;
-  expect(times).toEqual([3400, 4800]);
-  expect(request).toHaveBeenCalledTimes(1);
+  expect(times).toEqual(expected);
+  expect(request).toHaveBeenCalledTimes(calls);
 });
 
 it.each([
@@ -402,4 +416,292 @@ it.each([
   const timing = JSON.parse(info.mock.calls[0][1]);
   expect(timing).toMatchObject({ provider: "sol", limit, total: Math.min(reply, limit) });
   expect(JSON.stringify(info.mock.calls)).not.toMatch(/fake|jpeg|private|person walks|sonnet/i);
+});
+
+it("requires explicit consent even with a key, and runs Claude without a backup credential", async () => {
+  const read = vi.fn(() => "fake-sol");
+  for (const mode of [undefined, "claude"]) {
+    expect(solRoute(parseConfig({ cameras, visionPrimary: mode }).visionPrimary, read)).toBeUndefined();
+  }
+  expect(read).not.toHaveBeenCalled();
+  const mode = parseConfig({ cameras, visionPrimary: "claude-with-sol" }).visionPrimary;
+  expect(solRoute(mode, read)).toEqual(backup);
+  expect(solRoute("sol", read)).toBe("fake-sol");
+  parse.mockResolvedValue(fallback(negative));
+  await claudeDescriber("fake", "sonnet", "adaptive", solRoute(mode, () => null)).describe(input);
+  expect(request).not.toHaveBeenCalled();
+});
+
+const pair = { before: input.frame, after: input.closeup, cameraNote: input.cameraNote };
+const nothing = { left: false, taken: false, description: "Nothing left or taken." };
+const noMatch = { matches: false, description: "A sign." };
+const checks = () => [
+  () => claudeDescriber("fake", "sonnet", "adaptive", backup).describe(input),
+  () => claudeMatcher("fake", "sonnet", backup).match({ ...input, text: "a bike" }),
+  () => claudeDeliveryJudge("fake", "sonnet", backup).judge(pair),
+  () => claudeDeliveryJudge("fake", "sonnet", backup).judge({ ...pair, prompt: reminderPrompt("porch") }),
+];
+const tasks = ["verification", "match", "delivery", "reminder"] as const;
+const answers = [negative, noMatch, nothing, nothing];
+
+it("keeps primary decisions and sends only the corresponding camera guide and word cap", async () => {
+  for (const [i, run] of checks().entries()) {
+    parse.mockResolvedValueOnce(fallback(answers[i]));
+    expect(await run()).toEqual({ ...answers[i], model: "sonnet" });
+    const { system, messages } = parse.mock.calls[i][0];
+    expect(system).toBe(cameraPrompt(tasks[i]));
+    expect(system).toContain(evidenceRule);
+    expect(system).toContain("Style applies only to description");
+    const cap = i < 2 ? 25 : 20;
+    expect(messages[0].content[2].text).toContain(`at most ${cap} words`);
+    for (const example of system.split("this scene:\n")[1].split("\n")) {
+      expect(example.split(" ").length).toBeLessThanOrEqual(cap);
+    }
+  }
+  const pick = perCamera(config.claude, model => claudeDescriber("fake", model, "adaptive", backup));
+  parse.mockResolvedValue(fallback({ ...negative, actual: "unclear" }));
+  expect(await pick(config.cameras[1]).describe(input)).toMatchObject({ model: "haiku", actual: "unclear" });
+  const { v, store } = verifier(backup);
+  await v.tick();
+  expect(store.get("a")).toMatchObject({ model: "sonnet", status: "unsure" });
+  expect(request).not.toHaveBeenCalled();
+});
+
+const throttled = () => Anthropic.APIError.generate(429, {}, "private", new Headers({ "retry-after": "20" }));
+it("uses one sequential Sol check per throttled task and honors its negatives", async () => {
+  parse.mockRejectedValue(throttled());
+  for (const [i, run] of checks().entries()) {
+    request.mockResolvedValueOnce(sol(answers[i]));
+    expect(await run()).toEqual({ ...answers[i], model: "gpt-6.2-sol" });
+    expect(parse.mock.invocationCallOrder[i]).toBeLessThan(request.mock.invocationCallOrder[i]);
+    const body = JSON.parse(request.mock.calls[i][1].body);
+    expect(body).toMatchObject({ store: false, instructions: evidenceRule, text: { format: { name: tasks[i] } } });
+  }
+  expect(request).toHaveBeenCalledTimes(4);
+  expect(parse).toHaveBeenCalledTimes(4);
+});
+
+it("does not send refusals, permanent failures or malformed decisions to a second provider", async () => {
+  const route = claudeDescriber("fake", "sonnet", "adaptive", backup);
+  parse.mockResolvedValueOnce({ stop_reason: "refusal" }).mockResolvedValueOnce(fallback({}))
+    .mockRejectedValueOnce(Anthropic.APIError.generate(401, {}, "private", new Headers()));
+  for (let n = 0; n < 3; n++) await expect(route.describe(input)).rejects.toMatchObject({ transient: false });
+  expect(request).not.toHaveBeenCalled();
+});
+
+it("waits for Claude's quick retry, preserves cooldown when both fail and delivers once on recovery", async () => {
+  vi.useFakeTimers();
+  const error = Anthropic.APIError.generate(529, {}, "private", new Headers());
+  parse.mockRejectedValueOnce(error).mockRejectedValueOnce(throttled()).mockResolvedValueOnce(fallback(positive));
+  request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  let t = 1800000000;
+  const { v, store, onVerdict } = verifier(backup, () => t);
+  const tick = v.tick();
+  await vi.advanceTimersByTimeAsync(499);
+  expect(request).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await tick;
+  expect(store.get("a")).toMatchObject({ status: "failed", attempts: 1, retryAt: t + 20 });
+  t += 19;
+  await v.tick();
+  expect(onVerdict).not.toHaveBeenCalled();
+  t++;
+  await v.tick();
+  expect(onVerdict).toHaveBeenCalledTimes(1);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(parse).toHaveBeenCalledTimes(3);
+});
+
+it("aborts a hung primary before fallback and ignores a late positive", async () => {
+  vi.useFakeTimers();
+  const late = Promise.withResolvers<unknown>();
+  parse.mockReturnValue(late.promise);
+  request.mockResolvedValue(sol(positive));
+  const { v, onVerdict, store } = verifier(backup);
+  const tick = v.tick();
+  await vi.advanceTimersByTimeAsync(4999);
+  expect(request).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(parse.mock.calls[0][1].signal.aborted).toBe(true);
+  await tick;
+  late.resolve(fallback(positive));
+  await v.tick();
+  expect(store.get("a")).toMatchObject({ status: "verified", model: "gpt-6.2-sol" });
+  expect(onVerdict).toHaveBeenCalledTimes(1);
+});
+
+it("keeps slow Claude answers and never skips Sol after backup timeouts", async () => {
+  vi.useFakeTimers();
+  const d = claudeDescriber("fake", "sonnet", "adaptive", backup);
+  parse.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(fallback(negative)), 4900)))
+    .mockRejectedValue(throttled());
+  const slow = d.describe(input);
+  await vi.advanceTimersByTimeAsync(4900);
+  expect(await slow).toMatchObject({ model: "sonnet", is_real: false });
+  expect(request).not.toHaveBeenCalled();
+  request.mockReturnValue(new Promise(() => {}));
+  for (let i = 0; i < 2; i++) {
+    const failed = expect(d.describe(input)).rejects.toMatchObject({ transient: true, retrySeconds: 20 });
+    await vi.advanceTimersByTimeAsync(8000);
+    await failed;
+  }
+  request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(sol(negative)), 2300)));
+  for (let i = 0; i < 3; i++) {
+    const result = d.describe(input);
+    await vi.advanceTimersByTimeAsync(2300);
+    expect(await result).toMatchObject({ model: "gpt-6.2-sol", is_real: false });
+  }
+  expect(request).toHaveBeenCalledTimes(5);
+});
+
+it.each([
+  { outage: "Claude hang", expected: [6400, 7800, 9200, 10600, 12000, 13400], calls: 1 },
+  { outage: "Sol 401", expected: [13200, 26400, 39600, 52800, 66000, 79200], calls: 12 },
+])("delivers six simultaneous eligible alerts once through $outage, then recovers", async ({ outage, expected, calls }) => {
+  vi.useFakeTimers();
+  const start = Date.now();
+  const now = () => Date.now() / 1000;
+  const cam = camera("porch", "Porch", { describe: true, notify: { labels: ["person"] } });
+  const moments = Array.from({ length: 6 }, (_, i) => moment({
+    id: String(i), cameraId: cam.id, start: now(), end: null, eventIds: [String(i)],
+  }));
+  const sent: number[] = [];
+  const ids = new Set<string>();
+  const notifier = createNotifier({ now, log: () => {}, publicUrl: "https://example.invalid", cooldownSeconds: 0,
+    channels: [async p => { sent.push(Date.now() - start); ids.add(p.moment_id); return 1; }] });
+  const d = claudeDescriber("fake", "sonnet", "adaptive", backup);
+  const v = createVerifier({ cameras: [cam], source: memorySource(moments), store: new VerdictStore(null),
+    maxPerHour: 6, waitSeconds: 0, now, onVerdict: notifier.onVerdict, log: () => {}, describer: d });
+  if (outage === "Claude hang") {
+    parse.mockReturnValue(new Promise(() => {}));
+    request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(sol(positive)), 1400)));
+  } else {
+    parse.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(fallback(positive)), 8000)));
+    request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(new Response(null, { status: 401 })), 200)));
+  }
+  const tick = v.tick();
+  await vi.advanceTimersByTimeAsync(380000);
+  expect(await tick).toBe(6);
+  expect(sent).toEqual(expected);
+  expect(ids.size).toBe(6);
+  expect(await v.tick()).toBe(0);
+  expect(parse).toHaveBeenCalledTimes(calls);
+  expect(request).toHaveBeenCalledTimes(6);
+  parse.mockResolvedValueOnce(fallback(negative));
+  expect(await d.describe(input)).toMatchObject({ model: "sonnet", is_real: false });
+  expect(request).toHaveBeenCalledTimes(6);
+});
+
+it("probes Claude immediately if Sol fails during the brief timeout bypass", async () => {
+  vi.useFakeTimers();
+  const d = claudeDescriber("fake", "sonnet", "adaptive", backup);
+  parse.mockReturnValueOnce(new Promise(() => {})).mockResolvedValue(fallback(negative));
+  request.mockResolvedValueOnce(sol(positive)).mockResolvedValueOnce(new Response(null, { status: 503 }));
+  const result = d.describe(input);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(await result).toMatchObject({ model: "gpt-6.2-sol" });
+  for (let n = 0; n < 2; n++) expect(await d.describe(input)).toMatchObject({ model: "sonnet", is_real: false });
+  expect(parse).toHaveBeenCalledTimes(3);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it.each([400, 401, 402, 403, 404, 409, 413])("keeps Claude HTTP %i terminal", async status => {
+  parse.mockRejectedValue(Anthropic.APIError.generate(status, {}, "private", new Headers()));
+  await expect(claudeDescriber("fake", "sonnet", "adaptive", backup).describe(input)).rejects.toMatchObject({ transient: false });
+  expect(request).not.toHaveBeenCalled();
+});
+
+it.each([5500, 8000])("delivers once when Claude takes %i ms and Sol returns 401", async delay => {
+  vi.useFakeTimers();
+  const start = Date.now();
+  const now = () => Date.now() / 1000;
+  const cam = camera("porch", "Porch", { describe: true, notify: { labels: ["person"] } });
+  const sent: number[] = [];
+  const notifier = createNotifier({ now, log: () => {}, publicUrl: "https://example.invalid", cooldownSeconds: 0,
+    channels: [async () => { sent.push(Date.now() - start); return 1; }] });
+  const store = new VerdictStore(null);
+  const v = createVerifier({ cameras: [cam], source: memorySource([moment({
+    id: "slow", cameraId: cam.id, start: now(), end: null, eventIds: ["slow"],
+  })]), store, maxPerHour: 3, waitSeconds: 0, now, onVerdict: notifier.onVerdict, log: () => {},
+    describer: claudeDescriber("fake", "sonnet", "adaptive", backup) });
+  parse.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(fallback(positive)), delay)));
+  request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(new Response(null, { status: 401 })), 200)));
+  await vi.advanceTimersByTimeAsync(500);
+  for (let pass = 0; pass < 3; pass++) {
+    const tick = v.tick();
+    await vi.advanceTimersByTimeAsync(50000);
+    await tick;
+  }
+  expect(sent).toEqual([5700 + delay]);
+  expect(store.get("slow")).toMatchObject({ status: "verified", attempts: 1, model: "sonnet" });
+  expect(parse).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(parse.mock.calls[0][1].signal.aborted).toBe(true);
+});
+
+it.each([
+  [0, 5000, 8000], [1, 10000, 11000], [2, 15000, 16000], [3, 15000, 18000],
+])("recovers slow task %i after Sol disconnects, keeping a negative answer", async (i, limit, delay) => {
+  vi.useFakeTimers();
+  const start = Date.now();
+  parse.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(fallback(answers[i])), delay)));
+  request.mockRejectedValue(new Error("offline"));
+  const done = checks()[i]().then(answer => ({ answer, elapsed: Date.now() - start }));
+  await vi.advanceTimersByTimeAsync(limit + delay);
+  expect(await done).toEqual({ answer: { ...answers[i], model: "sonnet" }, elapsed: limit + delay });
+  expect(parse).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it("gives Claude extra time after failed bypass and restores the normal deadline on the next check", async () => {
+  vi.useFakeTimers();
+  const d = claudeDescriber("fake", "sonnet", "adaptive", backup);
+  parse.mockReturnValueOnce(new Promise(() => {}))
+    .mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(fallback(negative)), 8000)));
+  request.mockResolvedValueOnce(sol(positive)).mockResolvedValueOnce(new Response(null, { status: 401 }))
+    .mockResolvedValueOnce(sol(positive));
+  for (const [ms, model] of [[5000, "gpt-6.2-sol"], [8000, "sonnet"], [5000, "gpt-6.2-sol"]] as const) {
+    const result = d.describe(input);
+    await vi.advanceTimersByTimeAsync(ms);
+    expect(await result).toMatchObject({ model });
+  }
+  expect(parse).toHaveBeenCalledTimes(3);
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+it.each([[0, 33000], [1, 38000], [2, 50000], [3, 50000]])("bounds both hangs for task %i at %i ms", async (i, limit) => {
+  vi.useFakeTimers();
+  parse.mockReturnValue(new Promise(() => {}));
+  request.mockReturnValue(new Promise(() => {}));
+  const done = expect(checks()[i]()).rejects.toMatchObject({ transient: true, reason: "timeout" });
+  await vi.advanceTimersByTimeAsync(limit - 1);
+  expect(parse.mock.calls[1][1].signal.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await done;
+  expect(parse.mock.calls[1][1].signal.aborted).toBe(true);
+  expect(parse).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it("does not add a third Claude call when the quick retry hangs and Sol fails", async () => {
+  vi.useFakeTimers();
+  parse.mockRejectedValueOnce(Anthropic.APIError.generate(529, {}, "busy", new Headers()))
+    .mockReturnValue(new Promise(() => {}));
+  request.mockResolvedValue(new Response(null, { status: 503 }));
+  const done = expect(checks()[0]()).rejects.toMatchObject({ transient: true, reason: "timeout" });
+  await vi.advanceTimersByTimeAsync(5000);
+  await done;
+  expect(parse).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it("preserves a recovery Retry-After and never calls Sol twice", async () => {
+  vi.useFakeTimers();
+  parse.mockReturnValueOnce(new Promise(() => {})).mockRejectedValueOnce(throttled());
+  request.mockRejectedValue(new Error("offline"));
+  const done = expect(checks()[0]()).rejects.toMatchObject({ transient: true, retrySeconds: 20 });
+  await vi.advanceTimersByTimeAsync(5000);
+  await done;
+  expect(parse).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenCalledTimes(1);
 });

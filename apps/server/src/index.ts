@@ -1,4 +1,4 @@
-import { SOL } from "./vision.js";
+import { SOL, solRoute } from "./vision.js";
 import { readFileSync, rmSync, statfsSync } from "node:fs";
 import path from "node:path";
 import { claudeMaySee, loadConfig } from "./config.js";
@@ -195,7 +195,7 @@ function credential(name: string): string | null {
 const serverKey = credential("ANTHROPIC_API_KEY");
 const key = serverKey ?? site.key();
 // Preserve the existing picture-check gates, including disabling checks by removing the Claude key.
-const solKey = config.visionPrimary === "sol" ? credential("OPENAI_API_KEY") : undefined;
+const solKey = solRoute(config.visionPrimary, () => credential("OPENAI_API_KEY"));
 // History of what happened (history.ts): a SQLite file next to the other state, an index rebuilt from the files.
 const history = new History(path.join(config.stateDir, "history.db"));
 // Face recognition lives in the search service; only polled when a camera has it on.
@@ -522,7 +522,7 @@ const { app, canWatch, originOk, syncHistory, cameraOf, momentsBetween: appMomen
     storage: () => storageInfo(),
     isAdmin: admin,
     timeZone: config.ask.timeZone,
-    vision: claudeOn && config.cameras.some(claudeMaySee) ? (solKey ? "sol" : "claude") : "off",
+    vision: claudeOn && config.cameras.some(claudeMaySee) ? (solKey ? config.visionPrimary : "claude") : "off",
     claude: serverKey ? "server" : key ? "app" : null,
   }),
   // Settings → Audit log (admins)
@@ -656,7 +656,9 @@ if (key && describing.length && config.claude.maxPerHour > 0) {
     onVerdict: notifier ? notifier.onVerdict : undefined,
   }).start(solKey ? 500 : 1_000);
   if (solKey === null) console.error("[vision] Sol credential missing, using Claude");
-  console.log(`verifier on ${solKey ? `with ${SOL}, fallback ` : ""}for ${modelsLine(config.cameras.filter((c) => c.describe), config.claude)} (max ${config.claude.maxPerHour}/h)`);
+  const models = modelsLine(config.cameras.filter((c) => c.describe), config.claude);
+  const route = !solKey ? models : typeof solKey === "string" ? `${SOL}, fallback ${models}` : `${models}, fallback ${SOL}`;
+  console.log(`verifier on for ${route} (max ${config.claude.maxPerHour}/h)`);
   const deliveryCams = config.cameras.filter((c) => c.deliveries && c.describe && c.record);
   if (deliveryCams.length) {
     createDeliveryChecker({

@@ -89,10 +89,11 @@ HTTPS: [docker/README.md](docker/README.md).
 ## Privacy: what goes to Anthropic and OpenAI
 Everything runs on your machine. **Nothing is sent to Anthropic unless you add your own API key** in Settings → This
 install (or the `ANTHROPIC_API_KEY` line in `.env`). Claude is optional and bring-your-own-key; you pay Anthropic for
-what you use. Claude handles Ask and is the default for picture checks. With server config `"visionPrimary": "sol"`
-and a server `OPENAI_API_KEY`, **OpenAI receives the outdoor pictures and text below first**, including watch
-phrases and camera notes. The request sets `store: false`. Anthropic can receive the same data on failure or
-timeout. Without the OpenAI key, checks go directly to Anthropic. Settings → This install shows the active route.
+what you use. Claude handles Ask and is the default for picture checks.
+With a server `OPENAI_API_KEY` and explicit `visionPrimary` opt-in, **OpenAI can receive the outdoor pictures and
+text below**, including watch phrases and camera notes, with `store: false`. Choose `"claude-with-sol"` to send
+them to OpenAI after a temporary Anthropic failure or timeout. After a verification timeout and successful fallback, that model’s checks go directly to OpenAI for 15 seconds unless OpenAI fails. With `"sol"`, OpenAI receives them first
+and Anthropic can receive them on failure. Without the OpenAI key or opt-in, checks go directly to Anthropic. Settings → This install shows the active route.
 Picture checks only run on **outdoor** cameras with checks enabled. Ask remains Anthropic-only.
 - **Alert and person checks:** for each alert and each person moment, two pictures: the whole frame with the
   detection outlined, and a close-up of it, plus the camera's name and the detected label. A moment can be checked up

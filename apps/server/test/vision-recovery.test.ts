@@ -80,3 +80,36 @@ it("a new key gets a fresh check during another track's backoff", async () => {
   expect(store.get("a")).toMatchObject({ status: "verified", track: "second" });
   expect(delivered).toEqual([1100]);
 });
+
+it.each(["headers", "body"])("aborts an SDK hang waiting for %s before Sol sees the same masked inputs", async stage => {
+  vi.useFakeTimers();
+  const images = [Buffer.from("masked-frame"), Buffer.from("masked-crop")];
+  let signal: AbortSignal | undefined;
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    if (String(url).startsWith("https://api.openai.com/")) {
+      calls.push(signal?.aborted ? "sol after abort" : "unexpected overlap");
+      expect(body.input[0].content.slice(0, 2).map((i: any) => i.image_url)).toEqual(
+        images.map(b => "data:image/jpeg;base64," + b.toString("base64")));
+      return Response.json({ model: "gpt-6.2-sol", status: "completed", output: [{
+        type: "message", role: "assistant", status: "completed",
+        content: [{ type: "output_text", text: JSON.stringify({ is_real: true, actual: "person", description: "One person." }) }],
+      }] });
+    }
+    calls.push("claude");
+    signal = init.signal!;
+    expect(body.messages[0].content.slice(0, 2).map((i: any) => i.source.data)).toEqual(images.map(b => b.toString("base64")));
+    if (stage === "headers") return new Promise(() => {});
+    return new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{")); } }),
+      { headers: { "content-type": "application/json" } });
+  }));
+  const result = claudeDescriber("fake", "sonnet", "adaptive", { fallback: "fake-sol" }).describe({
+    cameraNote: "test", frame: images[0], closeup: images[1], label: "person", score: 0.9,
+  });
+  await vi.advanceTimersByTimeAsync(4999);
+  expect(calls).toEqual(["claude"]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await result).toMatchObject({ model: "gpt-6.2-sol" });
+  expect(calls).toEqual(["claude", "sol after abort"]);
+});

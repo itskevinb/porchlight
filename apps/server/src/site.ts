@@ -102,7 +102,7 @@ export interface SiteOptions {
   isAdmin: (req: Request) => boolean;
   /** What's in effect now. */
   timeZone: string;
-  vision?: "sol" | "claude" | "off";
+  vision?: "sol" | "claude-with-sol" | "claude" | "off";
   claude: "server" | "app" | null; // where the key in use came from (server = credential/env, can't change here)
   check?: (key: string) => Promise<string | null>;
   restart?: () => void;

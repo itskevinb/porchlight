@@ -77,10 +77,10 @@ export const metrics = {
 // Include the first failure after startup in increase(), even on a quiet camera.
 for (const task of ["verification", "match", "delivery", "reminder"]) {
   for (const provider of ["sol", "claude"]) {
+    if (task === "verification") metrics.visionAttempts.inc({ task, provider, result: "bypassed" }, 0);
     for (const result of ["ok", "failed", "timeout"]) metrics.visionAttempts.inc({ task, provider, result }, 0);
   }
   metrics.visionAttempts.inc({ task, provider: "sol", result: "unavailable" }, 0);
-  if (task === "verification") metrics.visionAttempts.inc({ task, provider: "sol", result: "bypassed" }, 0);
 }
 
 export function render(): string {

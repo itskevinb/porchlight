@@ -11,8 +11,18 @@ const RULES = path.join(import.meta.dirname, "../../../deploy/monitoring/alerts-
 /** Every (metric, result) pair an alert rule selects with result="x" or result=~"x|y", for the app's own metrics. */
 function ruleResults(rules: string, names: Set<string>): string[] {
   const out = new Set<string>();
-  for (const m of rules.matchAll(/(porchlight_[a-z_]+)\{[^}]*\bresult=~?"([^"]+)"/g))
-    if (names.has(m[1])) for (const r of m[2].split("|")) out.add(`${m[1]}{result="${r}"}`);
+  for (const m of rules.matchAll(/(porchlight_[a-z_]+)\{([^}]*)\bresult=~?"([^"]+)"/g)) {
+    if (!names.has(m[1])) continue;
+    const provider = m[2].match(/provider="([^"]+)"/)?.[1];
+    for (const r of m[3].split("|")) {
+      if (m[1] === "porchlight_vision_attempts_total") {
+        // Bypass is verifier-only. All other selected outcomes exist for every picture task.
+        for (const task of r === "bypassed" ? ["verification"] : ["verification", "match", "delivery", "reminder"]) {
+          out.add(`${m[1]}{provider="${provider}",result="${r}",task="${task}"}`);
+        }
+      } else out.add(`${m[1]}{result="${r}"}`);
+    }
+  }
   return [...out].sort();
 }
 
@@ -25,6 +35,7 @@ describe("metrics at start", () => {
     expect(wanted).toContain('porchlight_notifications_total{result="failed"}');
     expect(wanted).toContain('porchlight_offsite_uploads_total{result="failed"}');
     expect(wanted).toContain('porchlight_verifier_checks_total{result="retry"}');
+    expect(wanted).toContain('porchlight_vision_attempts_total{provider="claude",result="bypassed",task="verification"}');
     for (const series of wanted) expect(text, series).toContain(`${series} 0\n`);
   });
 

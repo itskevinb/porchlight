@@ -10,7 +10,7 @@ import { inHouse } from "../zone";
 
 interface Site {
   timeZone: string;
-  vision?: "sol" | "claude" | "off";
+  vision?: "sol" | "claude-with-sol" | "claude" | "off";
   claude: "server" | "app" | null; // server = set on the server (can't change here)
   boot: string; // changes when the app restarts
   storage: {
@@ -156,6 +156,8 @@ export function InstallPage() {
               <>
                 {site.vision === "sol"
                   ? "OpenAI checks outdoor pictures first. If it cannot answer, Anthropic (Claude) can receive the same pictures and text."
+                  : site.vision === "claude-with-sol"
+                  ? "Anthropic (Claude) checks outdoor pictures first. On temporary failure or timeout, OpenAI can receive the same pictures and text. After a timeout and successful fallback, OpenAI checks directly for up to 15 seconds."
                   : site.vision === "off" ? "Outdoor picture checks are off." : "Anthropic (Claude) checks outdoor pictures."}{" "}
                 Checks for alerts and people send a camera name or note, the detection, a frame and a close-up
                 that can show a face. A moment can be checked up to three times. "Alert in your words" sends the
